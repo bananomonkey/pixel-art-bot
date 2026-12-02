@@ -184,14 +184,16 @@ def test_resize_for_sticker_small_image_untouched():
 def test_main_keyboard_categories():
     kb = _keyboard(Settings(), "main")
     labels = [b.text for row in kb.inline_keyboard for b in row]
-    for need in ("🎨 Палитры", "🎛 Коррекции", "✨ Эффекты", "🖼 Кадр", "📤 Экспорт",
-                 "🎲 Другой стиль", "🎲 Демо", "↺ Сброс", "Средний ✓"):
+    for need in ("📦 Собрать ассет", "🖼 Спрайт", "⚡ Быстрый",
+                 "🎨 Палитры", "🎛 Коррекции", "✨ Эффекты", "🖼 Кадр",
+                 "🧵 Швы", "📤 Экспорт", "🎲 Другой стиль", "🎲 Демо", "↺ Сброс",
+                 "Средний ✓"):
         assert any(need in label for label in labels), need
-    assert len(kb.inline_keyboard) <= 4  # компактный главный экран
+    assert len(kb.inline_keyboard) <= 5
 
 
 def test_submenus_have_back_button():
-    for view in ("palettes", "adjust", "effects", "frame", "export"):
+    for view in ("palettes", "adjust", "effects", "frame", "export", "seam"):
         kb = _keyboard(Settings(), view)
         last_row = kb.inline_keyboard[-1]
         assert last_row[-1].callback_data == "menu:main", view
@@ -201,7 +203,8 @@ def test_palettes_submenu_contains_all():
     kb = _keyboard(Settings(), "palettes")
     labels = [b.text for row in kb.inline_keyboard for b in row]
     for need in ("Авто (16)", "Game Boy", "NES", "PICO-8", "C64", "Ч/Б",
-                 "1-bit", "ZX", "Sweetie", "CGA", "Свои", "Больше цветов"):
+                 "1-bit", "ZX", "Sweetie", "CGA", "Свои", "Больше цветов",
+                 "Метод:"):
         assert any(need in label for label in labels), need
 
 
@@ -265,9 +268,9 @@ def test_caption_custom_grid():
 
 def test_keyboard_has_custom_size_button():
     kb = _keyboard(Settings(), "main")
-    size_row = kb.inline_keyboard[0]
+    size_row = kb.inline_keyboard[1]
     assert any(b.callback_data == "size:custom" for b in size_row)
     custom = Settings(pixel_size="custom", custom_grid=33)
     kb = _keyboard(custom, "main")
-    labels = [b.text for b in kb.inline_keyboard[0]]
+    labels = [b.text for b in kb.inline_keyboard[1]]
     assert "📏 Свой ✓" in labels and "Средний" in labels  # пресет без ✓

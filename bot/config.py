@@ -30,9 +30,24 @@ MAX_IMAGE_SIDE = 4000  # не более 4000 px по большей сторо�
 SOURCE_MAX_SIDE = 1024  # исходник хранится уменьшенным до 1024 px по большей стороне
 RESULT_MAX_SIDE = 1024  # большая сторона результата ~1024 px (целое кратное сетки)
 
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    """Целое из окружения с клампом; мусор -> default."""
+    raw = (os.getenv(name) or "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return max(low, min(high, value))
+
+
 # --- состояние ---
-STATE_MAX_ENTRIES = 200  # LRU на 200 записей
-STATE_TTL_SECONDS = 30 * 60  # TTL записи — 30 минут (скользящий, обновляется при нажатии кнопок)
+# Сессия живёт сутки по умолчанию (раньше было 30 минут). Настраивается
+# SESSION_TTL_HOURS; значение зажимается в 1..168 часов.
+SESSION_TTL_HOURS = _env_int("SESSION_TTL_HOURS", 24, 1, 168)
+STATE_MAX_ENTRIES = _env_int("SESSION_MAX_ENTRIES", 400, 50, 2000)
+STATE_TTL_SECONDS = SESSION_TTL_HOURS * 3600  # скользящий TTL записи
+PACK_SESSION_TTL_SECONDS = SESSION_TTL_HOURS * 3600  # незавершённый пак тоже не вечен
 
 # --- устойчивость ---
 RATE_LIMIT_SECONDS = 3.0  # не более 1 фото в 3 секунды на пользователя
@@ -85,3 +100,10 @@ GRID_MIN = 8  # минимальный размер сетки по большо
 GRID_MAX = 256  # максимальный
 MAX_SHEET_FRAMES = 12  # кадров в спрайт-листе
 DEFAULT_CUSTOM_GRID = 96  # значение до ввода своего числа
+
+# --- генерация ассетов ---
+ASSET_MAX_PHOTOS = 24  # фото в одном паке/сессии
+SPRITE_EXPORT_SCALES = (1, 2, 4, 8)  # множители PNG для спрайта
+PBR_STRENGTH = 2.0  # сила normal map
+SPRITESHEET_MAX_FRAMES = 24  # кадров в спрайт-листе
+DEFAULT_PALETTE_METHOD = "kmeans"  # kmeans | median | octree

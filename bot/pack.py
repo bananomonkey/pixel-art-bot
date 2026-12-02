@@ -1,48 +1,60 @@
-"""Ассет-паки: пакетная пикселизация фото в бесшовные пиксельные текстуры.
+"""Ассет-паки: фото -> игровые бесшовные тайлы и полный набор карт.
 
-Сессия: /pack -> фото собираются в память (вместо обычной пикселизации) ->
-/packdone собирает пак. Настройки пака (PackSettings) запоминаются на
-пользователя и правятся панелью /packset. Всё в памяти процесса.
+Пакетный режим: фото собираются в память, затем ``build_asset_pack`` делает
+ZIP с тайлами нативного размера, PBR-картами, палитрой и метаданными для
+движков. Технологии бесшовности — в ``bot/seams.py``.
+
+Всё в памяти процесса; сессии пользователей истекают по TTL (по умолчанию
+сутки), чтобы незавершённые паки не занимали RAM вечно.
 """
 
 import io
+import json
 import re
+import time
 import zipfile
 from dataclasses import dataclass
 
 import numpy as np
 from PIL import Image
 
+from .config import ASSET_MAX_PHOTOS, PACK_SESSION_TTL_SECONDS
 from .palettes import FIXED_PALETTES, PALETTE_LABELS
 from .pixelart import (
+    DITHER_LABELS,
+    PALETTE_METHODS,
     build_autotile_set,
     contact_sheet,
     decode_source,
     make_seamless,
     mosaic_sheet,
-    normal_map,
+    pbr_maps,
     render_pack_tile,
     shared_palette_from_grids,
     square_crop,
 )
+from .seams import SEAM_LABELS, SEAM_MODES, seam_score
 
-MAX_PACK_PHOTOS = 20  # фото в одной сессии
-PACK_GRIDS: tuple[int, ...] = (16, 32, 64, 128)  # размеры тайлов (степени двойки)
-SEAM_MODES: dict[str, str] = {"blend": "Блендинг", "mirror": "Зеркало", "off": "Выкл"}
-PACK_COLORS = 32  # цветов в общей палитре режима «Авто»
+MAX_PACK_PHOTOS = ASSET_MAX_PHOTOS
+PACK_GRIDS: tuple[int, ...] = (16, 32, 64, 128)
+PACK_COLORS = 32
 
-sessions: dict[int, list[tuple[str | None, bytes]]] = {}  # user_id -> [(имя, байты)]
+# user_id -> [(имя, байты)]; touched_at нужен для TTL-очистки
+sessions: dict[int, list[tuple[str | None, bytes]]] = {}
+_touched_at: dict[int, float] = {}
 
 
 @dataclass
 class PackSettings:
     """Настройки ассет-пака; сохраняются на пользователя (PerUserStore)."""
 
-    grid: int = 64  # 16 | 32 | 64 | 128
-    seam: str = "blend"  # blend | mirror | off
-    palette: str = "auto"  # auto (общая) | custom | ключ фиксированной палитры
-    dither: str = "off"  # off | fs | atkinson | bayer
-    autotile: bool = False  # режим авто-тайлов: ровно 2 фото -> 16 переходов
+    grid: int = 64
+    seam: str = "auto"
+    palette: str = "auto"
+    palette_method: str = "kmeans"
+    dither: str = "off"
+    autotile: bool = False
+    autotile_style: str = "corner"  # corner | edge
 
     def palette_label(self) -> str:
         if self.palette == "auto":
@@ -52,9 +64,10 @@ class PackSettings:
         return PALETTE_LABELS.get(self.palette, self.palette)
 
     def dither_label(self) -> str:
-        from .pixelart import DITHER_LABELS
-
         return DITHER_LABELS.get(self.dither, self.dither)
+
+    def seam_label(self) -> str:
+        return SEAM_LABELS.get(self.seam, self.seam)
 
 
 def add_photo(user_id: int, data: bytes, name: str | None = None) -> int | None:
@@ -63,12 +76,24 @@ def add_photo(user_id: int, data: bytes, name: str | None = None) -> int | None:
     if len(bucket) >= MAX_PACK_PHOTOS:
         return None
     bucket.append((name, data))
+    _touched_at[user_id] = time.monotonic()
     return len(bucket)
 
 
 def pop_photos(user_id: int) -> list[tuple[str | None, bytes]]:
     """Забрать и закрыть сессию."""
+    _touched_at.pop(user_id, None)
     return sessions.pop(user_id, [])
+
+
+def purge_pack_sessions(now: float | None = None, ttl: float = PACK_SESSION_TTL_SECONDS) -> int:
+    """Удалить незавершённые сессии старше TTL; вернуть количество."""
+    now = time.monotonic() if now is None else now
+    expired = [uid for uid, ts in _touched_at.items() if now - ts > ttl]
+    for uid in expired:
+        sessions.pop(uid, None)
+        _touched_at.pop(uid, None)
+    return len(expired)
 
 
 def _safe_stem(name: str | None, index: int) -> str:
@@ -79,89 +104,199 @@ def _safe_stem(name: str | None, index: int) -> str:
     return stem or f"tile_{index:02d}"
 
 
+def _png_bytes(arr: np.ndarray) -> bytes:
+    """PNG из RGB/RGBA-тайла или одноканальной карты (L)."""
+    buffer = io.BytesIO()
+    Image.fromarray(arr).save(buffer, "PNG", optimize=True)
+    return buffer.getvalue()
+
+
+def _palette_json(palette: tuple) -> str:
+    return json.dumps(
+        {"colors": [f"#{r:02X}{g:02X}{b:02X}" for r, g, b in palette]},
+        ensure_ascii=False,
+    )
+
+
+def _gpl(palette: tuple, name: str = "asset-forge") -> str:
+    return "GIMP Palette\nName: " + name + "\nColumns: 3\n#\n" + "\n".join(
+        f"{r:3d} {g:3d} {b:3d}\t#{r:02X}{g:02X}{b:02X}" for r, g, b in palette
+    )
+
+
+def _hex(palette: tuple) -> str:
+    return "\n".join(f"{r:02X}{g:02X}{b:02X}" for r, g, b in palette) + "\n"
+
+
+def _tiled_tileset(entries: list[dict], grid: int) -> str:
+    """Tiled JSON (image collection) — тайлсет открывается в Tiled сразу."""
+    return json.dumps(
+        {
+            "type": "tileset",
+            "name": "asset-forge-pack",
+            "tilewidth": grid,
+            "tileheight": grid,
+            "tilecount": len(entries),
+            "columns": 0,
+            "imagecollection": {
+                "images": [
+                    {
+                        "id": index,
+                        "image": entry["base"],
+                        "width": grid,
+                        "height": grid,
+                    }
+                    for index, entry in enumerate(entries)
+                ]
+            },
+        },
+        ensure_ascii=False,
+        indent=1,
+    )
+
+
 def build_asset_pack(
-    sources: list[tuple[str | None, bytes]], settings: PackSettings, custom_palette: tuple | None = None
+    sources: list[tuple[str | None, bytes]],
+    settings: PackSettings,
+    custom_palette: tuple | None = None,
 ) -> tuple[bytes, bytes]:
     """Собрать пак: (zip_bytes, preview_png_bytes).
 
-    Пайплайн на тайл: decode (альфа сохраняется) -> квадратный кроп 1:1 ->
-    resize до сетки -> бесшовность (на сетке, ДО квантизации/дизеринга) ->
-    общая палитра -> тайловый дизеринг -> PNG нативного размера (без
-    апскейла — движки масштабируют сами).
+    На тайл: decode (альфа сохраняется) -> квадратный кроп 1:1 -> resize до
+    сетки -> бесшовность (до квантизации/дизеринга) -> общая палитра ->
+    тайловый дизеринг -> PNG нативного размера + normal/height/roughness/ao.
     """
     if settings.palette == "custom" and not custom_palette:
         raise ValueError("своя палитра не задана")
-    grids = []
-    for _name, data in sources:
-        img = decode_source(data, keep_alpha=True)
-        img = square_crop(img).resize((settings.grid, settings.grid), Image.Resampling.BOX)
-        arr = np.asarray(img, dtype=np.float64)
-        if arr.shape[-1] == 4 and settings.seam == "blend":
-            # блендинг только для RGB: альфу не трогаем, иначе прозрачный фон
-            # «закрашивается» содержимым с противоположной стороны тайла
-            rgb = np.clip(make_seamless(arr[..., :3], "blend"), 0, 255)
-            arr = np.dstack([rgb, arr[..., 3]])
-        else:
-            arr = make_seamless(arr, settings.seam)
-        grids.append(np.clip(arr, 0, 255).astype(np.uint8))
+    if settings.seam not in SEAM_MODES:
+        raise ValueError(f"неизвестный режим бесшовности: {settings.seam}")
+    if settings.palette_method not in PALETTE_METHODS:
+        settings = PackSettings(**{**settings.__dict__, "palette_method": "kmeans"})
 
+    raw_tiles: list[np.ndarray] = []
+    scores: list[float] = []
+    for _name, data in sources:
+        img = square_crop(decode_source(data, keep_alpha=True)).resize(
+            (settings.grid, settings.grid), Image.Resampling.BOX
+        )
+        arr = np.asarray(img, dtype=np.float64)
+        has_alpha = arr.shape[-1] == 4
+        rgb = make_seamless(arr[..., :3], settings.seam)
+        if has_alpha:
+            arr = np.dstack([np.clip(rgb, 0, 255), arr[..., 3]])
+        else:
+            arr = np.clip(rgb, 0, 255)
+        raw_tiles.append(arr.astype(np.uint8))
+        scores.append(seam_score(arr))
+
+    # общая палитра по видимым пикселям: прозрачные не должны «белить» цвета
+    visible = []
+    for tile in raw_tiles:
+        rgb = tile[..., :3]
+        if tile.shape[-1] == 4:
+            mask = tile[..., 3] >= 64
+            if mask.any():
+                rgb = rgb[mask]
+        visible.append(rgb.reshape(-1, 3))
+    palette_pixels = np.concatenate(visible, axis=0)
     if settings.palette == "auto":
-        palette = shared_palette_from_grids([g[..., :3] for g in grids], PACK_COLORS)
+        palette = shared_palette_from_grids(
+            [palette_pixels], PACK_COLORS, settings.palette_method
+        )
     elif settings.palette == "custom":
         palette = custom_palette
     else:
         palette = FIXED_PALETTES[settings.palette]
 
-    autotile = settings.autotile and len(grids) == 2
+    autotile = settings.autotile and len(raw_tiles) == 2
     if autotile:
-        raw_tiles = build_autotile_set(grids[0][..., :3], grids[1][..., :3])
+        raw = build_autotile_set(
+            raw_tiles[0][..., :3], raw_tiles[1][..., :3], style=settings.autotile_style
+        )
         stems = [f"blob_{bits:04b}" for bits in range(16)]
-        tiles = [render_pack_tile(t, palette, settings.dither) for t in raw_tiles]
+        tiles = [render_pack_tile(tile, palette, settings.dither) for tile in raw]
+        tile_scores = [seam_score(tile) for tile in tiles]
     else:
-        tiles = [render_pack_tile(grid, palette, settings.dither) for grid in grids]
+        stems = []
+        tiles = []
+        tile_scores = []
+        for index, tile in enumerate(raw_tiles):
+            stems.append(_safe_stem(sources[index][0], index + 1))
+            rendered = render_pack_tile(tile, palette, settings.dither)
+            tiles.append(rendered)
+            tile_scores.append(seam_score(rendered))
 
     counts: dict[str, int] = {}
+    entries: list[dict] = []
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        stems_out = []
-        for index, tile in enumerate(tiles, 1):
-            base = stems[index - 1] if autotile else _safe_stem(sources[index - 1][0], index)
+        for index, tile in enumerate(tiles):
+            base = stems[index]
             number = counts.get(base, 0) + 1
             counts[base] = number
             stem = base if number == 1 else f"{base}_{number}"
-            stems_out.append(stem)
+            base_name = f"{stem}_{settings.grid}x{settings.grid}.png"
+            archive.writestr(base_name, _png_bytes(tile))
             rgb_tile = tile[..., :3]
-            bio = io.BytesIO()
-            Image.fromarray(tile).save(bio, "PNG", optimize=True)
-            archive.writestr(f"{stem}_{settings.grid}x{settings.grid}.png", bio.getvalue())
-            # карта нормалей (для динамического 2D-освещения в движках)
-            nrm = io.BytesIO()
-            Image.fromarray(normal_map(rgb_tile), "RGB").save(nrm, "PNG", optimize=True)
-            archive.writestr(f"{stem}_normal.png", nrm.getvalue())
+            maps = pbr_maps(rgb_tile)
+            map_names = {}
+            for map_name, map_arr in maps.items():
+                file_name = f"{stem}_{map_name}.png"
+                archive.writestr(file_name, _png_bytes(map_arr))
+                map_names[map_name] = file_name
             # сверхсжатая версия 4×4 — миникарты и дальние LOD
-            cmap = io.BytesIO()
-            Image.fromarray(rgb_tile, "RGB").resize((4, 4), Image.Resampling.BOX).save(
-                cmap, "PNG", optimize=True
+            cmap = Image.fromarray(rgb_tile, "RGB").resize((4, 4), Image.Resampling.BOX)
+            cmap_buf = io.BytesIO()
+            cmap.save(cmap_buf, "PNG", optimize=True)
+            archive.writestr(f"{stem}_4x4.png", cmap_buf.getvalue())
+            entries.append(
+                {
+                    "name": stem,
+                    "base": base_name,
+                    "maps": map_names,
+                    "color_4x4": f"{stem}_4x4.png",
+                    "seam_score_before": round(scores[index] if not autotile else scores[0], 5),
+                    "seam_score_after": round(tile_scores[index], 5),
+                }
             )
-            archive.writestr(f"{stem}_4x4.png", cmap.getvalue())
-        # палитра пака для редакторов (GIMP/Aseprite/.hex)
-        gpl = "GIMP Palette\nName: pixel-art-pack\nColumns: 3\n#\n" + "\n".join(
-            f"{r:3d} {g:3d} {b:3d}\t#{r:02X}{g:02X}{b:02X}" for r, g, b in palette
-        )
-        hexfile = "\n".join(f"{r:02X}{g:02X}{b:02X}" for r, g, b in palette) + "\n"
-        archive.writestr("palette.gpl", gpl)
-        archive.writestr("palette.hex", hexfile)
 
-    # превью: RGBA-тайлы кладём на белый фон
-    rgb_tiles = []
-    for tile in tiles:
-        if tile.shape[-1] == 4:
-            solid = tile[..., 3:4] >= 128
-            tile = np.where(solid, tile[..., :3], 255).astype(np.uint8)
-        rgb_tiles.append(tile)
-    # превью: каждый тайл мозаикой 3×3 (стыки видно сразу); авто-тайлы по отдельности
-    preview = (contact_sheet(rgb_tiles, scale=max(1, 512 // settings.grid)) if autotile
-               else mosaic_sheet(tiles))
+        archive.writestr("palette.gpl", _gpl(palette))
+        archive.writestr("palette.hex", _hex(palette))
+        archive.writestr("palette.json", _palette_json(palette))
+        archive.writestr("tileset.tiled.json", _tiled_tileset(entries, settings.grid))
+        manifest = {
+            "format": "asset-forge/pack",
+            "version": 1,
+            "grid": settings.grid,
+            "seam": settings.seam,
+            "seam_label": settings.seam_label(),
+            "palette": settings.palette,
+            "palette_method": settings.palette_method,
+            "dither": settings.dither,
+            "autotile": bool(autotile),
+            "autotile_style": settings.autotile_style if autotile else None,
+            "tiles": entries,
+        }
+        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1))
+        archive.writestr(
+            "README.txt",
+            "Asset Forge pack\n"
+            f"grid: {settings.grid}x{settings.grid}\n"
+            f"seam: {settings.seam}\n"
+            "files: <tile>_<grid>.png, <tile>_normal.png, <tile>_height.png,\n"
+            "       <tile>_roughness.png, <tile>_ao.png, <tile>_4x4.png\n"
+            "also: palette.gpl/.hex/.json, tileset.tiled.json, manifest.json\n",
+        )
+
+    # превью: каждый тайл мозаикой 3×3 (стыки видно сразу); авто-тайлы отдельно
+    preview = (
+        contact_sheet(
+            [np.where(t[..., 3:4] >= 128, t[..., :3], 255).astype(np.uint8) if t.shape[-1] == 4 else t for t in tiles],
+            scale=max(1, 512 // settings.grid),
+        )
+        if autotile
+        else mosaic_sheet(tiles)
+    )
     preview_buffer = io.BytesIO()
     preview.save(preview_buffer, "PNG", optimize=True)
     return buffer.getvalue(), preview_buffer.getvalue()

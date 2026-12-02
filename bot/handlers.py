@@ -1,7 +1,9 @@
-"""Хэндлеры aiogram 3.x: фото/стикеры/GIF, кнопки стиля, инлайн, свои палитры, любимый стиль.
+"""Хэндлеры aiogram 3.x: фото/GIF -> игровые ассеты, спрайты и тайлы.
 
-Никаких команд вводить не нужно: пришло фото -> сразу результат с кнопками.
-Фото и результаты только в памяти (io.BytesIO), на диск не пишутся и не логируются.
+Сценарий по умолчанию: пришло фото -> превью с кнопками, один тап по
+«Собрать ассет» отдаёт ZIP с бесшовным тайлом, PBR-картами, палитрой и
+метаданными. Режимы «Быстрый ассет», «Спрайт» и «Спрайт-лист» собирают
+архив сразу после присланного файла. Всё в памяти, на диск не пишется.
 """
 
 import asyncio
@@ -34,6 +36,13 @@ from .admin import (
     record_photo,
     register_admin_handlers,
 )
+from .assets import (
+    SheetSettings,
+    SpriteSettings,
+    build_quick_asset,
+    build_sprite_bundle,
+    build_spritesheet_bundle,
+)
 from .config import (
     ADJUSTMENT_STEP,
     MAX_SHEET_FRAMES,
@@ -50,6 +59,7 @@ from .config import (
     SATURATION_RANGE,
     SHARPNESS_RANGE,
     SHARPNESS_STEP,
+    SESSION_TTL_HOURS,
     STATE_MAX_ENTRIES,
     STATE_TTL_SECONDS,
     USER_STORE_MAX_ENTRIES,
@@ -58,25 +68,26 @@ from .pack import (
     MAX_PACK_PHOTOS,
     PACK_GRIDS,
     PackSettings,
-    SEAM_MODES,
     add_photo,
     build_asset_pack,
     pop_photos,
+    purge_pack_sessions,
     sessions as pack_sessions,
 )
+from .seams import SEAM_LABELS, SEAM_MODES
 from .palettes import FIXED_PALETTES, PALETTE_LABELS, PALETTE_ORDER, parse_hex_colors
 from .pixelart import (
     DITHER_LABELS,
     DITHER_MODES,
     GRID_BY_SIZE,
+    PALETTE_METHODS,
+    PALETTE_METHOD_LABELS,
     ImageTooLargeError,
     UnsupportedMediaError,
     build_demo_image,
-    build_sprite_sheet,
     decode_source,
     encode_source,
     extract_first_frame,
-    extract_frames,
     extract_palette,
     parse_grid,
     render,
@@ -101,6 +112,7 @@ _palette_flow: set[int] = set()  # пользователи, ожидающие 
 _grid_flow: dict[int, tuple[int, int]] = {}  # user_id -> (chat_id, message_id) цели
 _sheet_sessions: set[int] = set()  # пользователи, собирающие спрайт-лист
 _sheet_file: dict[int, str] = {}  # user_id -> file_id присланой анимации
+_quick_mode: dict[int, str] = {}  # user_id -> asset | sprite | sheet (один следующий файл)
 _recent_entry: dict[int, tuple[int, int]] = {}  # chat_id -> последнее (chat_id, message_id)
 _jobs = asyncio.Semaphore(MAX_CONCURRENT_JOBS)  # не более 2 одновременных обработок
 _last_photo_at: dict[int, float] = {}
@@ -109,16 +121,23 @@ _albums_seen: "OrderedDict[str, None]" = OrderedDict()
 _demo_source: bytes | None = None
 
 # --- реплики ---
-TEXT_NOT_A_PHOTO = "Пришли фото, сделаю пиксель-арт"
-TEXT_ANIMATED = "Пока только фото"
-TEXT_STALE = "Исходное фото устарело, пришли его заново"
+TEXT_NOT_A_PHOTO = "Пришли фото — сделаю ассет"
+TEXT_ANIMATED = "Этот формат не поддержан: пришли фото или GIF"
+TEXT_STALE = f"Сессия истекла (храним {SESSION_TTL_HOURS} ч), пришли файл заново"
 TEXT_TOO_BIG_FILE = "Файл слишком большой — до 20 МБ"
 TEXT_TOO_BIG_DIMS = "Изображение слишком большое — максимум 4000×4000"
-TEXT_RATE_LIMIT = "Слишком часто — не чаще одного фото в 3 секунды"
+TEXT_RATE_LIMIT = "Слишком часто — подожди пару секунд"
 TEXT_ERROR = "Что-то пошло не так. Попробуй ещё раз."
 TEXT_COLORS_ONLY_AUTO = "Число цветов меняется только в режиме «Авто»"
 TEXT_COLORS_MAX = "Максимум — 64 цвета"
 TEXT_COLORS_MIN = "Минимум — 8 цветов"
+TEXT_PACK_DONE = "Ассет готов"
+
+QUICK_HINTS = {
+    "asset": "⚡ Быстрый ассет: пришли фото — сразу соберу бесшовный тайл с картами и палитрой.",
+    "sprite": "🖼 Спрайт: пришли фото — вырежу фон, пикселизую и отдам PNG 1×–8× с картами.",
+    "sheet": "🎞 Спрайт-лист: пришли GIF или MP4 — соберу ленту кадров с JSON для движка.",
+}
 
 # кнопка -> (поле Settings, диапазон, шаг, значение по умолчанию)
 _ADJUSTMENTS = {
@@ -131,7 +150,7 @@ _GRID_STEP = 8  # шаг кнопок «Сетка −/+»
 _CROP_MODES = ("off", "fill", "pad")  # весь кадр | объект крупно | объект с полем
 _OUTLINE_LABELS = {"off": "выкл", "dark": "тёмная", "volume": "объёмная"}
 _SEAM_LABELS = {"off": "выкл", "blend": "блендинг", "mirror": "зеркало"}
-_VIEWS = ("main", "palettes", "adjust", "effects", "frame", "export", "grid")
+_VIEWS = ("main", "palettes", "adjust", "effects", "frame", "export", "grid", "seam", "start")
 
 
 def _effective_grid(settings: Settings) -> int:
@@ -157,6 +176,12 @@ async def cmd_cancel(message: Message) -> None:
     if uid in _grid_flow:
         _grid_flow.pop(uid, None)
         cancelled = True
+    if _quick_mode.pop(uid, None) is not None:
+        cancelled = True
+    if uid in _sheet_sessions:
+        _sheet_sessions.discard(uid)
+        _sheet_file.pop(uid, None)
+        cancelled = True
     await message.answer("Действие отменено." if cancelled else "Нет активного действия.")
 
 
@@ -164,27 +189,35 @@ async def cmd_cancel(message: Message) -> None:
 async def cmd_start(message: Message) -> None:
     chats.touch(message.chat.id)
     await message.answer(
-        "Пришли фото, стикер или GIF — сразу верну пиксель-арт 🎨\n\n"
-        "Под результатом кнопки: размер пикселя, палитра, дизеринг, коррекции, "
-        "«🔖 Запомнить» (стиль для новых фото) и «📎 Скачать PNG» без сжатия.\n"
-        "Напиши /demo, чтобы попробовать на примере."
+        "🎮 Asset Forge — генератор игровых ассетов.\n\n"
+        "Фото → бесшовные текстуры, спрайты и тайлсеты. GIF/MP4 → спрайт-листы.\n"
+        "В каждом архиве: PNG нативного размера, normal/height/roughness/AO, "
+        "палитра и метаданные для Tiled/Unity/Godot.\n\n"
+        "Начни с одной кнопки — дальше просто пришли файл.\n"
+        "Сессия хранения исходников: " + str(SESSION_TTL_HOURS) + " ч.",
+        reply_markup=_start_keyboard(),
     )
 
 
 @router.message(Command("help"))
 async def cmd_help(message: Message) -> None:
     await message.answer(
-        "Как пользоваться:\n"
-        "1. Пришли фото, стикер или GIF (выйдет первый кадр).\n"
-        "2. Получишь пиксель-арт; под ним — кнопки-категории.\n\n"
-        "Категории кнопок:\n"
-        "🎨 Палитры — Авто, Game Boy, NES, PICO-8, C64, Ч/Б, 1-bit, ZX, Sweetie, CGA, Свои\n"
-        "🎛 Коррекции — дизеринг, контраст, насыщенность, резкость\n"
-        "✨ Эффекты — обводка, CRT-сканлайны, зерно\n"
-        "🖼 Кадр — ✂️ вырезать фон, 🎯 только объект, отступ\n"
-        "📤 Экспорт — 🔖 запомнить стиль, 📎 PNG, 🧩 стикер 512, 💧 водяной знак\n\n"
-        "Ассет-паки текстур: /pack → фото → /packdone; настройки — /packset.\nСпрайт-лист из GIF/MP4: /sheet → анимация → /sheetdone.\n\n"
-        "Команды: /palette, /mystyle, /demo, /grid N (свой уровень пикселизации)."
+        "Быстрый старт (один тап):\n"
+        "⚡ Быстрый ассет — фото → ZIP с бесшовным тайлом и PBR-картами.\n"
+        "🖼 Спрайт — фото → вырезанный спрайт PNG 1×/2×/4×/8×.\n"
+        "🎞 Спрайт-лист — GIF/MP4 → лента кадров + JSON.\n"
+        "📦 Пак — несколько фото → общий тайлсет.\n\n"
+        "Под результатом:\n"
+        "📦 Собрать ассет — архив из текущей картинки.\n"
+        "🧵 Швы — 7 технологий бесшовности: авто, блендинг, кросс-фейд, "
+        "мин-шов, периодизация, зеркало, выкл.\n"
+        "🎨 Палитры — Авто, Game Boy, NES, PICO-8, C64, Ч/Б, 1-bit, ZX, "
+        "Sweetie, CGA, Свои; метод: K-means, медианное сечение, октодерево.\n"
+        "🎛 Дизеринг — FS, Аткинсон, Байер 8×8/4×4, шум IGN.\n"
+        "🖼 Кадр — вырезать фон, объект крупно, отступ, проверка стыков 3×3.\n\n"
+        "Команды: /quick, /sprite, /sheet, /pack, /packdone, /packset, "
+        "/tile, /palette, /mystyle, /demo, /grid N, /cancel.\n"
+        "Справка по архиву — в README.txt внутри ZIP."
     )
 
 
@@ -257,20 +290,50 @@ async def cmd_grid(message: Message, bot: Bot, command: CommandObject | None = N
     )
 
 
+@router.message(Command("quick"))
+async def cmd_quick(message: Message) -> None:
+    """Один тап: следующее фото сразу станет ассет-паком."""
+    await _start_quick(message, "asset")
+
+
+@router.message(Command("tile"))
+async def cmd_tile(message: Message) -> None:
+    """Следующее фото -> один бесшовный тайл со всеми картами."""
+    await _start_quick(message, "asset")
+
+
+@router.message(Command("sprite"))
+async def cmd_sprite(message: Message) -> None:
+    """Следующее фото -> вырезанный спрайт с экспортом 1×–8×."""
+    await _start_quick(message, "sprite")
+
+
+async def _start_quick(message: Message, kind: str) -> None:
+    uid = _user_ok(message)
+    if uid is None:
+        return
+    chats.touch(message.chat.id)
+    _quick_mode[uid] = kind
+    _sheet_sessions.discard(uid)
+    _sheet_file.pop(uid, None)
+    await message.answer(QUICK_HINTS.get(kind, QUICK_HINTS["asset"]) + "\n/cancel — отмена.")
+
+
 @router.message(Command("sheet"))
 async def cmd_sheet(message: Message) -> None:
-    """Спрайт-лист из GIF/MP4: все кадры в общей палитре, лента PNG."""
+    """GIF/MP4 -> спрайт-лист с JSON; собирается сразу после анимации."""
     uid = _user_ok(message)
     if uid is None:
         return
     chats.touch(message.chat.id)
     _sheet_sessions.add(uid)
+    _quick_mode[uid] = "sheet"
     settings = pack_settings.get(uid) or PackSettings()
     await message.answer(
-        "🎬 Режим спрайт-листа: пришли GIF или MP4 — бот раскадрует до "
-        f"{MAX_SHEET_FRAMES} кадров, пикселизирует в общей палитре и склеит "
-        f"ленту {settings.grid}×{settings.grid} × N кадров.\n"
-        "/sheetdone — собрать (настройки: /packset), /sheetcancel — отмена."
+        "🎞 Пришли GIF или MP4 — сразу соберу спрайт-лист и JSON.\n"
+        f"До {MAX_SHEET_FRAMES} кадров, ячейка {settings.grid}×{settings.grid}, "
+        "одна палитра на все кадры.\n"
+        "/packset — размер и палитра, /cancel — отмена."
     )
 
 
@@ -279,36 +342,17 @@ async def cmd_sheetdone(message: Message, bot: Bot) -> None:
     uid = _user_ok(message)
     if uid is None:
         return
-    if uid not in _sheet_sessions:
-        await message.answer("Сессии спрайт-листа нет. /sheet — начать.")
-        return
-    _sheet_sessions.discard(uid)
     file_id = _sheet_file.get(uid)
     if not file_id:
-        await message.answer("Анимация не прислана. /sheet — начать заново.")
+        await message.answer("Анимация не прислана. /sheet — начать.")
         return
+    _sheet_sessions.discard(uid)
+    _quick_mode.pop(uid, None)
     settings = pack_settings.get(uid) or PackSettings()
     custom = custom_palettes.get(uid) if settings.palette == "custom" else None
-    await bot.send_message(message.chat.id, "🎬 Раскладываю на кадры…")
+    await bot.send_message(message.chat.id, "🎞 Раскладываю на кадры…")
     data = await _download(bot, file_id)
-    async with _jobs:
-        frames = await asyncio.to_thread(extract_frames, data, MAX_SHEET_FRAMES)
-        png, preview = await asyncio.to_thread(
-            build_sprite_sheet, frames, settings.grid,
-            custom if settings.palette == "custom" else None,
-            settings.dither,
-        )
-    await bot.send_document(
-        chat_id=message.chat.id,
-        document=BufferedInputFile(png, filename=f"spritesheet_{settings.grid}px.png"),
-        caption=f"🎬 {len(frames)} кадров · {settings.grid}×{settings.grid} · "
-        f"одна палитра на все кадры",
-    )
-    await bot.send_photo(
-        chat_id=message.chat.id,
-        photo=BufferedInputFile(preview, filename="sheet_preview.png"),
-        caption="🖼 Превью (×4)",
-    )
+    await _send_sheet_bundle(message.chat.id, bot, data, settings, custom)
 
 
 @router.message(Command("sheetcancel"))
@@ -316,10 +360,44 @@ async def cmd_sheetcancel(message: Message) -> None:
     uid = _user_ok(message)
     if uid is None:
         return
-    dropped = uid in _sheet_sessions
+    dropped = uid in _sheet_sessions or uid in _quick_mode
     _sheet_sessions.discard(uid)
     _sheet_file.pop(uid, None)
+    _quick_mode.pop(uid, None)
     await message.answer("Сессия спрайт-листа отменена." if dropped else "Активной сессии нет.")
+
+
+async def _send_sheet_bundle(chat_id: int, bot: Bot, data: bytes, settings: PackSettings,
+                             custom: tuple | None) -> None:
+    """Собрать и отправить спрайт-лист (ZIP + превью)."""
+    palette = settings.palette
+    if palette == "custom" and not custom:
+        palette = "auto"
+    sheet_settings = SheetSettings(
+        grid=settings.grid,
+        palette=palette,
+        palette_method=settings.palette_method,
+        dither=settings.dither,
+        max_frames=MAX_SHEET_FRAMES,
+        cut_bg=False,
+    )
+    async with _jobs:
+        zip_bytes, preview = await asyncio.to_thread(
+            build_spritesheet_bundle, data, sheet_settings, custom
+        )
+    await bot.send_document(
+        chat_id=chat_id,
+        document=BufferedInputFile(zip_bytes, filename=f"spritesheet_{settings.grid}px.zip"),
+        caption=(
+            f"🎞 Спрайт-лист {settings.grid}×{settings.grid} · {settings.palette_label()} · "
+            "sheet.png + JSON для Aseprite/Phaser + палитра"
+        ),
+    )
+    await bot.send_photo(
+        chat_id=chat_id,
+        photo=BufferedInputFile(preview, filename="sheet_preview.png"),
+        caption="Превью: кадры, прозрачность и стыки",
+    )
 
 
 @router.message(Command("demo"))
@@ -467,6 +545,16 @@ async def on_photo(message: Message, bot: Bot) -> None:
     if uid is None:
         return
     chats.touch(message.chat.id)
+    if uid in _quick_mode:
+        if _quick_mode[uid] == "sheet":
+            await message.answer("Для спрайт-листа пришли GIF или MP4.")
+            return
+        if not _allow_rate(uid):
+            await message.answer(TEXT_RATE_LIMIT)
+            return
+        data = await _download(bot, message.photo[-1].file_id)
+        await _process_quick(message, bot, data, _quick_mode[uid])
+        return
     if uid in pack_sessions:  # режим ассет-пака: фото в буфер, без пикселизации
         data = await _download(bot, message.photo[-1].file_id)
         count = add_photo(uid, data, name=None)
@@ -505,6 +593,23 @@ async def on_document(message: Message, bot: Bot) -> None:
         return
     if document.file_size is not None and document.file_size > MAX_FILE_SIZE:
         await message.answer(TEXT_TOO_BIG_FILE)
+        return
+    if uid in _quick_mode:
+        if _quick_mode[uid] == "sheet" and not is_gif:
+            await message.answer("Для спрайт-листа пришли GIF или MP4.")
+            return
+        if not _allow_rate(uid):
+            await message.answer(TEXT_RATE_LIMIT)
+            return
+        data = await _download(bot, document.file_id)
+        kind = _quick_mode[uid]
+        if is_gif and kind == "sheet":
+            _quick_mode.pop(uid, None)
+            await _send_sheet_bundle(message.chat.id, bot, data,
+                                     pack_settings.get(uid) or PackSettings(),
+                                     custom_palettes.get(uid))
+        else:
+            await _process_quick(message, bot, data, kind, first_frame=is_gif)
         return
     if uid in pack_sessions:  # режим ассет-пака: файл в буфер
         data = await _download(bot, document.file_id)
@@ -549,12 +654,24 @@ async def on_animation(message: Message, bot: Bot) -> None:
     if uid is None:
         return
     chats.touch(message.chat.id)
-    if uid in _sheet_sessions:
-        _sheet_file[uid] = message.animation.file_id
-        await message.answer("🎬 Анимация принята. /sheetdone — собрать спрайт-лист.")
+    if uid in _quick_mode or uid in _sheet_sessions:
+        kind = _quick_mode.get(uid) or "sheet"
+        if kind != "sheet":
+            await message.answer("Для этого режима пришли фото, не анимацию.")
+            return
+        if not _allow_rate(uid):
+            await message.answer(TEXT_RATE_LIMIT)
+            return
+        _quick_mode.pop(uid, None)
+        _sheet_sessions.discard(uid)
+        _sheet_file.pop(uid, None)
+        data = await _download(bot, message.animation.file_id)
+        await _send_sheet_bundle(message.chat.id, bot, data,
+                                 pack_settings.get(uid) or PackSettings(),
+                                 custom_palettes.get(uid))
         return
     if uid in pack_sessions:
-        await message.answer("🧱 Для пака нужны фото (не анимации).")
+        await message.answer("Для пака нужны фото, не анимации.")
         return
     if not _allow_rate(uid):
         await message.answer(TEXT_RATE_LIMIT)
@@ -569,6 +686,85 @@ async def _download(bot: Bot, file_id: str) -> bytes:
     buffer = io.BytesIO()
     await bot.download_file(file.file_path, destination=buffer)
     return buffer.getvalue()
+
+
+async def _process_quick(
+    message: Message, bot: Bot, data: bytes, kind: str, *, first_frame: bool = False
+) -> None:
+    """Один тап после файла: сразу собрать и отправить готовый архив."""
+    uid = message.from_user.id if message.from_user else None
+    settings = pack_settings.get(uid) if uid is not None else None
+    settings = settings or PackSettings()
+    custom = custom_palettes.get(uid) if uid is not None else None
+    if kind == "sheet":
+        await message.answer("Для спрайт-листа нужен GIF или MP4.")
+        _quick_mode.pop(uid, None) if uid is not None else None
+        return
+    palette = settings.palette
+    if palette == "custom" and not custom:
+        palette = "auto"
+    try:
+        if first_frame and kind != "sheet":
+            data = await asyncio.to_thread(extract_first_frame, data)
+        if kind == "sprite":
+            fav = favorites.get(uid) if uid is not None else None
+            sprite_settings = SpriteSettings(
+                grid=settings.grid,
+                palette=palette,
+                palette_method=settings.palette_method,
+                dither=settings.dither,
+                outline=(fav.outline if fav and fav.outline != "off" else "dark"),
+                padding=8,
+            )
+            async with _jobs:
+                zip_bytes, preview = await asyncio.to_thread(
+                    build_sprite_bundle, data, sprite_settings, custom
+                )
+            filename = f"sprite_{settings.grid}px.zip"
+            caption = (
+                f"🖼 Спрайт {sprite_settings.grid}px · вырезан фон · "
+                "PNG 1×/2×/4×/8× + normal/height/roughness/AO + палитра"
+            )
+        else:
+            async with _jobs:
+                zip_bytes, preview = await asyncio.to_thread(
+                    build_quick_asset,
+                    data,
+                    grid=settings.grid,
+                    seam=settings.seam,
+                    palette=palette,
+                    palette_method=settings.palette_method,
+                    dither=settings.dither,
+                )
+            filename = f"asset_pack_{settings.grid}px.zip"
+            caption = (
+                f"📦 Ассет {settings.grid}×{settings.grid} · шов: {settings.seam_label()} · "
+                "PNG + normal/height/roughness/AO + палитра + Tiled JSON"
+            )
+        await bot.send_document(
+            chat_id=message.chat.id,
+            document=BufferedInputFile(zip_bytes, filename=filename),
+            caption=caption,
+        )
+        await bot.send_photo(
+            chat_id=message.chat.id,
+            photo=BufferedInputFile(preview, filename="preview.png"),
+            caption="Превью. Настройки — /packset, следующий файл — снова команда.",
+        )
+        if uid is not None:
+            record_photo(uid)
+    except ImageTooLargeError:
+        await message.answer(TEXT_TOO_BIG_DIMS)
+    except UnsupportedMediaError:
+        await message.answer(TEXT_ANIMATED)
+    except ValueError as exc:
+        await message.answer(f"Не получилось: {exc}")
+    except Exception as exc:  # noqa: BLE001 — пользователю без трейсбека
+        logger.error("быстрый ассет не собрался: %s: %s", type(exc).__name__, exc)
+        await message.answer(TEXT_ERROR)
+    finally:
+        if uid is not None:
+            _quick_mode.pop(uid, None)
 
 
 async def _process_new(
@@ -693,6 +889,22 @@ async def cb_size(callback: CallbackQuery, bot: Bot) -> None:
 @router.callback_query(F.data.startswith("pal:"))
 async def cb_palette(callback: CallbackQuery, bot: Bot) -> None:
     value = (callback.data or "").split(":", 1)[-1]
+    if value == "method":
+        loaded = _load(callback)
+        if loaded is None:
+            await _stale(callback)
+            return
+        chat_id, message_id, entry = loaded
+        current = entry.settings.palette_method
+        index = PALETTE_METHODS.index(current) if current in PALETTE_METHODS else 0
+        method = PALETTE_METHODS[(index + 1) % len(PALETTE_METHODS)]
+        await _apply(
+            callback, bot, chat_id, message_id, entry,
+            replace(entry.settings, palette_method=method),
+            toast=f"Палитра: {PALETTE_METHOD_LABELS[method]}",
+            view="palettes",
+        )
+        return
     if value not in PALETTE_ORDER and value != "custom":
         await callback.answer()
         return
@@ -1018,6 +1230,140 @@ async def cb_frame(callback: CallbackQuery, bot: Bot) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("seam:"))
+async def cb_seam(callback: CallbackQuery, bot: Bot) -> None:
+    """Выбор технологии бесшовности из подменю «🧵 Швы»."""
+    loaded = _load(callback)
+    if loaded is None:
+        await _stale(callback)
+        return
+    mode = (callback.data or "").split(":", 1)[-1]
+    if mode not in SEAM_MODES:
+        await callback.answer()
+        return
+    chat_id, message_id, entry = loaded
+    await _apply(
+        callback, bot, chat_id, message_id, entry,
+        replace(entry.settings, seamless=mode),
+        toast=f"Шов: {SEAM_LABELS[mode]}",
+        view="seam",
+    )
+
+
+@router.callback_query(F.data.startswith("qa:"))
+async def cb_quick_action(callback: CallbackQuery, bot: Bot) -> None:
+    """Большие кнопки под результатом: собрать ассет/спрайт или включить режим."""
+    uid = callback.from_user.id if callback.from_user else None
+    if uid is None:
+        await callback.answer()
+        return
+    action = (callback.data or "").split(":", 1)[1]
+    if action in ("quick", "asset_next"):
+        _quick_mode[uid] = "asset"
+        await callback.answer()
+        await callback.message.answer(QUICK_HINTS["asset"] + "\n/cancel — отмена.")
+        return
+    if action == "sprite_next":
+        _quick_mode[uid] = "sprite"
+        await callback.answer()
+        await callback.message.answer(QUICK_HINTS["sprite"] + "\n/cancel — отмена.")
+        return
+    if action == "sheet_next":
+        _sheet_sessions.add(uid)
+        _quick_mode[uid] = "sheet"
+        await callback.answer()
+        await callback.message.answer(QUICK_HINTS["sheet"] + "\n/cancel — отмена.")
+        return
+    if action == "help":
+        await callback.answer()
+        await cmd_help(callback.message)
+        return
+
+    loaded = _load(callback)
+    if loaded is None:
+        await _stale(callback)
+        return
+    chat_id, _message_id, entry = loaded
+    settings = pack_settings.get(uid) or PackSettings()
+    custom = custom_palettes.get(uid)
+    palette = settings.palette
+    if palette == "custom" and not custom:
+        palette = "auto"
+    await callback.answer("Собираю архив…")
+    try:
+        if action == "sprite":
+            sprite_settings = SpriteSettings(
+                grid=settings.grid,
+                palette=palette,
+                palette_method=settings.palette_method,
+                dither=settings.dither,
+                outline=entry.settings.outline if entry.settings.outline != "off" else "dark",
+            )
+            async with _jobs:
+                zip_bytes, preview = await asyncio.to_thread(
+                    build_sprite_bundle, entry.source, sprite_settings, custom
+                )
+            filename = f"sprite_{settings.grid}px.zip"
+            caption = (
+                f"🖼 Спрайт {settings.grid}px · PNG 1×/2×/4×/8× + PBR-карты + палитра"
+            )
+        else:
+            async with _jobs:
+                zip_bytes, preview = await asyncio.to_thread(
+                    build_asset_pack, [(None, entry.source)], settings, custom
+                )
+            filename = f"asset_pack_{settings.grid}px.zip"
+            caption = (
+                f"📦 Ассет {settings.grid}×{settings.grid} · шов: {settings.seam_label()} · "
+                "PNG + normal/height/roughness/AO + палитра + Tiled JSON"
+            )
+        await bot.send_document(
+            chat_id=chat_id,
+            document=BufferedInputFile(zip_bytes, filename=filename),
+            caption=caption,
+        )
+        await bot.send_photo(
+            chat_id=chat_id,
+            photo=BufferedInputFile(preview, filename="preview.png"),
+            caption="Превью: стыки, палитра и прозрачность",
+        )
+    except ValueError as exc:
+        await callback.answer(f"Не получилось: {exc}", show_alert=True)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("сборка ассета не удалась: %s: %s", type(exc).__name__, exc)
+        await callback.answer(TEXT_ERROR, show_alert=True)
+
+
+@router.callback_query(F.data.startswith("mode:"))
+async def cb_mode(callback: CallbackQuery, bot: Bot) -> None:
+    """Стартовый экран: быстрые режимы одним тапом."""
+    uid = callback.from_user.id if callback.from_user else None
+    if uid is None:
+        await callback.answer()
+        return
+    mode = (callback.data or "").split(":", 1)[1]
+    if mode == "help":
+        await callback.answer()
+        await cmd_help(callback.message)
+        return
+    if mode == "pack":
+        pack_sessions.setdefault(uid, [])
+        await callback.answer()
+        await callback.message.answer(
+            f"📦 Пак: пришли до {MAX_PACK_PHOTOS} фото одним альбомом или по одному. "
+            "Потом /packdone — соберу ZIP."
+        )
+        return
+    if mode not in ("asset", "sprite", "sheet"):
+        await callback.answer()
+        return
+    _quick_mode[uid] = mode
+    if mode == "sheet":
+        _sheet_sessions.add(uid)
+    await callback.answer()
+    await callback.message.answer(QUICK_HINTS[mode] + "\n/cancel — отмена.")
+
+
 @router.callback_query(F.data.startswith("export:"))
 async def cb_export(callback: CallbackQuery, bot: Bot) -> None:
     """Экспорт: стикер (способ доставки) и водяной знак (на результат)."""
@@ -1079,7 +1425,7 @@ async def cmd_pack(message: Message) -> None:
     pack_sessions[uid] = []
     await message.answer(
         "🧱 Режим ассет-пака включён.\n\n"
-        "Пришли фото-текстуры — альбомом или по одному (до 20).\n"
+        f"Пришли фото-текстуры — альбомом или по одному (до {MAX_PACK_PHOTOS}).\n"
         "Каждое станет бесшовным тайлом; индивидуальные настройки пикселизации "
         "в этом режиме не применяются — пак собирается по общим настройкам.\n\n"
         "/packdone — собрать пак (zip + превью)\n"
@@ -1113,7 +1459,7 @@ async def cmd_packdone(message: Message, bot: Bot) -> None:
         document=BufferedInputFile(zip_bytes, filename=f"asset_pack_{settings.grid}x{settings.grid}.zip"),
         caption=(
             f"📦 {'16 авто-тайлов' if settings.autotile and len(sources) == 2 else f'{len(sources)} тайлов'} · "
-            f"{settings.grid}×{settings.grid} · бесшовность: {SEAM_MODES[settings.seam]} · "
+            f"{settings.grid}×{settings.grid} · бесшовность: {settings.seam_label()} · "
             f"{settings.palette_label()} · дизеринг: {settings.dither_label()} · "
             f"нормал-мапы, 4×4, .gpl/.hex в архиве"
         ),
@@ -1150,9 +1496,10 @@ def _pack_text(settings: PackSettings) -> str:
     return (
         "🧱 Настройки ассет-пака\n\n"
         f"Размер тайла: {settings.grid}×{settings.grid}\n"
-        f"Бесшовность: {SEAM_MODES[settings.seam]}\n"
-        f"Палитра: {settings.palette_label()}\n"
-        f"Дизеринг: {'вкл' if settings.dither else 'выкл'}\n\n"
+        f"Бесшовность: {settings.seam_label()}\n"
+        f"Палитра: {settings.palette_label()} ({PALETTE_METHOD_LABELS.get(settings.palette_method, settings.palette_method)})\n"
+        f"Дизеринг: {settings.dither_label()}\n"
+        f"Авто-тайлы: {settings.autotile_style if settings.autotile else 'выкл'}\n\n"
         "Тайлы — квадратные PNG 1:1 натурального размера (без апскейла, "
         "движки масштабируют сами), бесшовные.\n"
         "/pack — начать, /packdone — собрать, /packcancel — отмена."
@@ -1166,12 +1513,13 @@ def _pack_keyboard(settings: PackSettings) -> InlineKeyboardMarkup:
         )
         for grid in PACK_GRIDS
     ]
-    seam_row = [
+    seam_buttons = [
         InlineKeyboardButton(
-            text=_mark(label, settings.seam == key), callback_data=f"pk:seam:{key}"
+            text=_mark(SEAM_LABELS[key], settings.seam == key), callback_data=f"pk:seam:{key}"
         )
-        for key, label in SEAM_MODES.items()
+        for key in SEAM_MODES
     ]
+    seam_rows = [seam_buttons[i:i + 3] for i in range(0, len(seam_buttons), 3)]
     palette_buttons = []
     for key in ("auto", "custom", *FIXED_PALETTES.keys()):
         if key == "auto":
@@ -1194,8 +1542,16 @@ def _pack_keyboard(settings: PackSettings) -> InlineKeyboardMarkup:
             text=_mark("🧩 Авто-тайлы (2 фото)", settings.autotile), callback_data="pk:autotile"
         ),
     ]
+    method_row = [InlineKeyboardButton(
+        text=f"Метод палитры: {PALETTE_METHOD_LABELS.get(settings.palette_method, 'K-means')}",
+        callback_data="pk:pmethod",
+    )]
+    style_row = [InlineKeyboardButton(
+        text=f"Схема авто-тайлов: {'углы' if settings.autotile_style == 'corner' else 'стороны'}",
+        callback_data="pk:astyle",
+    )]
     return InlineKeyboardMarkup(
-        inline_keyboard=[grid_row, seam_row, dither_row, *palette_rows]
+        inline_keyboard=[grid_row, *seam_rows, dither_row, method_row, style_row, *palette_rows]
     )
 
 
@@ -1219,6 +1575,12 @@ async def cb_pack_set(callback: CallbackQuery) -> None:
         settings.dither = modes[(modes.index(settings.dither) + 1) % len(modes)] if settings.dither in modes else modes[1]
     elif len(parts) == 2 and parts[1] == "autotile":
         settings.autotile = not settings.autotile
+    elif len(parts) == 2 and parts[1] == "pmethod":
+        methods = list(PALETTE_METHODS)
+        index = methods.index(settings.palette_method) if settings.palette_method in methods else 0
+        settings.palette_method = methods[(index + 1) % len(methods)]
+    elif len(parts) == 2 and parts[1] == "astyle":
+        settings.autotile_style = "edge" if settings.autotile_style == "corner" else "corner"
     else:
         await callback.answer()
         return
@@ -1322,6 +1684,23 @@ def _mark(text: str, active: bool) -> str:
     return f"{text} ✓" if active else text
 
 
+def _start_keyboard() -> InlineKeyboardMarkup:
+    """Стартовый экран: четыре режима и справка, всё в один тап."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="⚡ Быстрый ассет", callback_data="mode:asset"),
+                InlineKeyboardButton(text="🖼 Спрайт", callback_data="mode:sprite"),
+            ],
+            [
+                InlineKeyboardButton(text="🎞 Спрайт-лист", callback_data="mode:sheet"),
+                InlineKeyboardButton(text="📦 Пак из фото", callback_data="mode:pack"),
+            ],
+            [InlineKeyboardButton(text="❓ Как пользоваться", callback_data="mode:help")],
+        ]
+    )
+
+
 def _keyboard(settings: Settings, view: str = "main") -> InlineKeyboardMarkup:
     """Клавиатура-категории: главный экран и подменю с «⬅️ В меню»."""
     back = [[InlineKeyboardButton(text="⬅️ В меню", callback_data="menu:main")]]
@@ -1339,6 +1718,11 @@ def _keyboard(settings: Settings, view: str = "main") -> InlineKeyboardMarkup:
             [InlineKeyboardButton(text=text, callback_data=f"pal:{key}") for text, key in labels[i : i + 3]]
             for i in range(0, len(labels), 3)
         ]
+        keyboard.append([
+            InlineKeyboardButton(
+                text=f"Метод: {PALETTE_METHOD_LABELS.get(settings.palette_method, 'K-means')}",
+                callback_data="pal:method"),
+        ])
         keyboard.append([
             InlineKeyboardButton(text="Больше цветов", callback_data="more"),
             InlineKeyboardButton(text="Меньше цветов", callback_data="less"),
@@ -1399,8 +1783,27 @@ def _keyboard(settings: Settings, view: str = "main") -> InlineKeyboardMarkup:
                 [InlineKeyboardButton(
                     text=f"🎯 Кадр: {crop_labels[settings.crop_mode] if settings.crop_mode in crop_labels else 'Весь кадр'}",
                     callback_data="frame:crop")],
-                [InlineKeyboardButton(text="🧱 Бесшовный: " + _SEAM_LABELS.get(settings.seamless, "выкл"),
+                [InlineKeyboardButton(text="🧱 Бесшовный: " + SEAM_LABELS.get(settings.seamless, "выкл"),
                                       callback_data="frame:seamless")],
+                [InlineKeyboardButton(text="🧵 Все технологии швов", callback_data="menu:seam"),
+                 InlineKeyboardButton(text="🔀 Проверка 3×3", callback_data="frame:tiled")],
+                *back,
+            ]
+        )
+    if view == "seam":
+        short = ("auto", "blend", "feather", "cut", "periodic", "mirror", "off")
+        rows = []
+        for index in range(0, len(short), 2):
+            row = []
+            for mode in short[index:index + 2]:
+                row.append(InlineKeyboardButton(
+                    text=_mark(SEAM_LABELS[mode], settings.seamless == mode),
+                    callback_data=f"seam:{mode}",
+                ))
+            rows.append(row)
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                *rows,
                 [InlineKeyboardButton(text="🔀 Проверка 3×3 (стыки)", callback_data="frame:tiled")],
                 *back,
             ]
@@ -1441,6 +1844,11 @@ def _keyboard(settings: Settings, view: str = "main") -> InlineKeyboardMarkup:
     )
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            [
+                InlineKeyboardButton(text="📦 Собрать ассет", callback_data="qa:pack"),
+                InlineKeyboardButton(text="🖼 Спрайт", callback_data="qa:sprite"),
+                InlineKeyboardButton(text="⚡ Быстрый", callback_data="qa:quick"),
+            ],
             size_row,
             [
                 InlineKeyboardButton(text=_mark("🎨 Палитры", palette_done), callback_data="menu:palettes"),
@@ -1449,10 +1857,11 @@ def _keyboard(settings: Settings, view: str = "main") -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(text=_mark("🖼 Кадр", frame_done), callback_data="menu:frame"),
+                InlineKeyboardButton(text="🧵 Швы", callback_data="menu:seam"),
                 InlineKeyboardButton(text=_mark("📤 Экспорт", export_done), callback_data="menu:export"),
-                InlineKeyboardButton(text="🎲 Другой стиль", callback_data="random"),
             ],
             [
+                InlineKeyboardButton(text="🎲 Другой стиль", callback_data="random"),
                 InlineKeyboardButton(text="🎲 Демо", callback_data="demo"),
                 InlineKeyboardButton(text="↺ Сброс", callback_data="reset_all"),
             ],
@@ -1474,7 +1883,8 @@ def _caption(settings: Settings) -> str:
         )
     )
     dither_short = DITHER_LABELS.get(settings.dither, settings.dither)
-    text = f"🎨 {_grid_label(settings)} · {palette_label} · дизеринг: {dither_short}"
+    method = PALETTE_METHOD_LABELS.get(settings.palette_method, "K-means")
+    text = f"🎮 {_grid_label(settings)} · {palette_label} ({method}) · дизеринг: {dither_short}"
     extras = []
     if settings.cut_bg:
         extras.append("фон вырезан")
@@ -1483,7 +1893,7 @@ def _caption(settings: Settings) -> str:
     elif settings.crop_mode == "pad":
         extras.append("объект с полем")
     if settings.seamless != "off":
-        extras.append("бесшовный тайл")
+        extras.append("шов: " + SEAM_LABELS.get(settings.seamless, settings.seamless))
     if settings.outline != "off":
         extras.append("обводка " + _OUTLINE_LABELS[settings.outline])
     if settings.contrast != DEFAULT_CONTRAST:
@@ -1502,7 +1912,7 @@ def _describe_settings(settings: Settings) -> str:
 
 
 def _filename(settings: Settings) -> str:
-    return f"pixel_art_{settings.pixel_size}_{settings.palette}.png"
+    return f"asset_{settings.pixel_size}_{settings.palette}.png"
 
 
 def _allow_rate(user_id: int) -> bool:
@@ -1540,8 +1950,11 @@ async def periodic_purge() -> None:
             removed = store.purge_expired()
             if removed:
                 logger.info("очищено истёкших записей: %d", removed)
+            pack_removed = purge_pack_sessions()
+            if pack_removed:
+                logger.info("очищено истёкших сессий пака: %d", pack_removed)
             prune_daily()
-        except Exception:  # noqa: BLE001 — фон не должен падать
+        except Exception:
             logger.exception("ошибка очистки состояния")
 
 

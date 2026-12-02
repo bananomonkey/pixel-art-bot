@@ -1,4 +1,4 @@
-"""Точка входа pixel-art-bot: long polling, переменные окружения BOT_TOKEN и ADMIN_IDS."""
+"""Точка входа Asset Forge: long polling, BOT_TOKEN и ADMIN_IDS."""
 
 import asyncio
 import logging
@@ -19,21 +19,22 @@ async def _on_startup(bot: Bot) -> None:
     _tasks.append(asyncio.create_task(periodic_purge()))
     _tasks.append(asyncio.create_task(broadcast_worker(bot)))
     await bot.set_my_commands([
-        BotCommand(command="start", description="Пришли фото — получишь пиксель-арт"),
-        BotCommand(command="help", description="Как пользоваться и какие палитры"),
-        BotCommand(command="palette", description="Своя палитра: hex, файл .hex или фото"),
-        BotCommand(command="mystyle", description="Показать/сбросить сохранённый стиль"),
-        BotCommand(command="demo", description="Попробовать на примере"),
-        BotCommand(command="grid", description="Свой уровень пикселизации: /grid 48"),
-        BotCommand(command="pack", description="Ассет-пак: собрать тайлы из фото"),
-        BotCommand(command="packdone", description="Пак: закончить и собрать zip"),
-        BotCommand(command="packset", description="Пак: настройки (размер, бесшовность)"),
-        BotCommand(command="packcancel", description="Пак: отменить сессию"),
-        BotCommand(command="sheet", description="Спрайт-лист из GIF/MP4"),
-        BotCommand(command="sheetdone", description="Спрайт-лист: закончить и собрать"),
-        BotCommand(command="sheetcancel", description="Спрайт-лист: отменить"),
+        BotCommand(command="start", description="Asset Forge: быстрый старт"),
+        BotCommand(command="quick", description="Следующее фото → готовый ассет-пак"),
+        BotCommand(command="sprite", description="Следующее фото → спрайт PNG 1×–8×"),
+        BotCommand(command="sheet", description="GIF/MP4 → спрайт-лист + JSON"),
+        BotCommand(command="pack", description="Пак из нескольких фото"),
+        BotCommand(command="packdone", description="Собрать пак (zip)"),
+        BotCommand(command="packset", description="Настройки ассетов: шов, размер, палитра"),
+        BotCommand(command="packcancel", description="Отменить сессию пака"),
+        BotCommand(command="tile", description="Один бесшовный тайл из фото"),
+        BotCommand(command="palette", description="Своя палитра: hex или фото"),
+        BotCommand(command="grid", description="Свой размер сетки: /grid 48"),
+        BotCommand(command="mystyle", description="Сохранённый стиль"),
+        BotCommand(command="demo", description="Пример на демо-картинке"),
+        BotCommand(command="help", description="Все режимы и кнопки"),
     ])
-    logging.info("бот запущен (long polling)")
+    logging.info("Asset Forge запущен (long polling)")
 
 
 async def _on_shutdown(bot: Bot) -> None:

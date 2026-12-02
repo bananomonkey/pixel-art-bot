@@ -545,3 +545,100 @@ def test_photo_flow_end_to_end(env):
     _run(handlers.on_photo(message, env.bot))
     assert any(name == "send_photo" for name, *_ in env.bot.calls)
     assert stats["photos"] >= 1
+
+
+# ------------------------------------------------------------------ ассет-режимы
+
+
+def test_quick_asset_photo_flow(env):
+    """/quick: следующее фото сразу отдаёт ZIP и превью, без промежуточных кнопок."""
+    uid = 77
+    handlers._quick_mode.clear()
+    handlers.pack_sessions.clear()
+    handlers._last_photo_at.clear()
+    handlers._quick_mode[uid] = "asset"
+    message = Message(
+        message_id=771,
+        chat=Chat(id=env.chat_id, type="private"),
+        date=datetime.now(timezone.utc),
+        from_user=User(id=uid, is_bot=False, first_name="t"),
+        photo=[PhotoSize(file_id="qa1", file_unique_id="u", width=800, height=600)],
+    )
+    env.bot.calls.clear()
+    _run(handlers.on_photo(message, env.bot))
+    assert any(call[0] == "send_document" for call in env.bot.calls)
+    assert any(call[0] == "send_photo" for call in env.bot.calls)
+    assert uid not in handlers._quick_mode
+
+
+def test_quick_sprite_photo_flow(env):
+    uid = 78
+    handlers._quick_mode.clear()
+    handlers._last_photo_at.clear()
+    handlers._quick_mode[uid] = "sprite"
+    message = Message(
+        message_id=781,
+        chat=Chat(id=env.chat_id, type="private"),
+        date=datetime.now(timezone.utc),
+        from_user=User(id=uid, is_bot=False, first_name="t"),
+        photo=[PhotoSize(file_id="qa2", file_unique_id="u", width=600, height=600)],
+    )
+    env.bot.calls.clear()
+    _run(handlers.on_photo(message, env.bot))
+    assert any(call[0] == "send_document" for call in env.bot.calls)
+    assert uid not in handlers._quick_mode
+
+
+def test_qa_pack_from_current_result(env):
+    env.bot.calls.clear()
+    cq = _callback(env, "qa:pack")
+    _run(handlers.cb_quick_action(cq, env.bot))
+    assert any(name == "send_document" for name, _ in env.bot.calls), cq.toasts
+    assert any(name == "send_photo" for name, _ in env.bot.calls)
+
+
+def test_qa_sprite_from_current_result(env):
+    env.bot.calls.clear()
+    cq = _callback(env, "qa:sprite")
+    _run(handlers.cb_quick_action(cq, env.bot))
+    assert any(name == "send_document" for name, _ in env.bot.calls), cq.toasts
+
+
+def test_seam_menu_and_mode(env):
+    cq = _callback(env, "menu:seam")
+    _run(handlers.cb_menu(cq, env.bot))
+    assert handlers.store.get(env.chat_id, env.message_id).view == "seam"
+    env.bot.calls.clear()
+    cq = _callback(env, "seam:cut")
+    _run(handlers.cb_seam(cq, env.bot))
+    assert handlers.store.get(env.chat_id, env.message_id).settings.seamless == "cut"
+    assert any(name == "edit_message_media" for name, _ in env.bot.calls)
+
+
+def test_seamless_preview_modes_render(env):
+    for mode in ("auto", "blend", "feather", "cut", "periodic", "mirror"):
+        cq = _callback(env, f"seam:{mode}")
+        _run(handlers.cb_seam(cq, env.bot))
+        assert handlers.store.get(env.chat_id, env.message_id).settings.seamless == mode
+
+
+def test_start_keyboard_has_all_quick_modes():
+    kb = handlers._start_keyboard()
+    callbacks = {b.callback_data for row in kb.inline_keyboard for b in row}
+    assert {"mode:asset", "mode:sprite", "mode:sheet", "mode:pack", "mode:help"} <= callbacks
+
+
+def test_quick_command_sets_one_shot_mode():
+    uid = 991
+    handlers._quick_mode.clear()
+
+    class FakeMessage(SimpleNamespace):
+        async def answer(self, text, **kwargs):
+            self.text = text
+
+    message = FakeMessage(from_user=SimpleNamespace(id=uid), chat=SimpleNamespace(id=1))
+    _run(handlers.cmd_quick(message))
+    assert handlers._quick_mode[uid] == "asset"
+    _run(handlers.cmd_sprite(message))
+    assert handlers._quick_mode[uid] == "sprite"
+    handlers._quick_mode.clear()

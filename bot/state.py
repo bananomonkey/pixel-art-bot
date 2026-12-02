@@ -13,6 +13,8 @@ from .config import (
     DEFAULT_CUSTOM_GRID,
     DEFAULT_SATURATION,
     DEFAULT_SHARPNESS,
+    STATE_MAX_ENTRIES,
+    STATE_TTL_SECONDS,
 )
 
 # --- уровни размера пикселя: сетка по большей стороне ---
@@ -30,11 +32,12 @@ COLOR_STEPS: tuple[int, ...] = (8, 16, 32, 64)
 
 @dataclass
 class Settings:
-    """Настройки пиксель-арта для одного фото."""
+    """Настройки ассета для одного исходника."""
 
     pixel_size: str = "medium"  # small | medium | large | huge | custom
     custom_grid: int = DEFAULT_CUSTOM_GRID  # свой уровень пикселизации (8–256)
     palette: str = "auto"  # auto | gameboy | nes | pico8 | c64 | bw | bw1 | zx | sweetie | cga | custom
+    palette_method: str = "kmeans"  # kmeans | median | octree — как строится «Авто»
     n_colors: int = 16  # только для «Авто», одно из COLOR_STEPS
     dither: str = "off"  # off | fs | atkinson | bayer
     details: bool = False  # чёткость мелких деталей
@@ -46,7 +49,7 @@ class Settings:
     crop_mode: str = "off"  # off (весь кадр) | fill (объект крупно) | pad (объект с полем)
     # эффекты
     outline: str = "off"  # off | dark (тёмный контур) | volume (со светом/тенью)
-    seamless: str = "off"  # off | blend | mirror — бесшовный тайл
+    seamless: str = "off"  # off | auto | blend | feather | cut | periodic | mirror
     crt: bool = False  # сканлайны
     grain: bool = False  # зерно
     show_grid: bool = False  # подсветка границ пикселей
@@ -83,7 +86,11 @@ class StateStore:
     так что активная сессия не «протухает» посреди настройки стиля.
     """
 
-    def __init__(self, max_entries: int = 200, ttl_seconds: float = 1800.0):
+    def __init__(
+        self,
+        max_entries: int = STATE_MAX_ENTRIES,
+        ttl_seconds: float = STATE_TTL_SECONDS,
+    ):
         self._max_entries = max_entries
         self._ttl_seconds = ttl_seconds
         self._entries: "OrderedDict[tuple[int, int], Entry]" = OrderedDict()

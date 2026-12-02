@@ -56,7 +56,7 @@ _bans: set[int] = set()
 # admin_id -> {"stage": post|mode|days|interval, "purpose", "mode", "target_days", "chat_id", "message_id"}
 _flow: dict[int, dict] = {}
 
-# фильтр-перехватчик сообщений админа во время флоу (фото админа без флоу — обычный пиксель-арт)
+# фильтр-перехватчик сообщений админа во время флоу (фото админа вне флоу — обычный ассет)
 _ADMIN_CAPTURE = (
     (F.photo | F.document | F.animation | F.video | (F.text & ~F.text.startswith("/")))
     & F.from_user.id.in_(ADMIN_SET)
@@ -124,7 +124,7 @@ def daily_text() -> str:
     """Текстовая «графическая» статистика за последние 14 дней."""
     if not _daily:
         return "📈 Статистики пока нет."
-    lines = ["📈 Статистика по дням (фото ▏пользователи ▏отправлено):"]
+    lines = ["📈 Статистика по дням (ассеты ▏пользователи ▏отправлено):"]
     days = sorted(_daily)[-14:]
     max_photos = max(_daily[key]["photos"] for key in days) or 1
     for key in days:
@@ -146,7 +146,7 @@ def _panel_text() -> str:
         "🛠 Панель администратора\n\n"
         f"👥 Чатов в базе: {len(chats)}\n"
         f"🚫 Забанено: {len(_bans)}\n"
-        f"🎨 Обработано фото: {stats['photos']} (сегодня: {today['photos']})\n"
+        f"🎮 Сгенерировано ассетов: {stats['photos']} (сегодня: {today['photos']})\n"
         f"📤 Отправлено рассылками: {stats['sent']}\n"
         f"📢 Активных рассылок: {len(broadcasts)}\n"
         f"💾 Шаблонов: {len(templates)}\n\n"

@@ -1,4 +1,4 @@
-"""Классическая обработка изображений: фото -> пиксель-арт. Без ИИ, без сети.
+"""Классическая обработка изображений: фото -> пиксельные ассеты. Без ИИ, без сети.
 
 Чистые функции (вход/выход — bytes/PIL/numpy), без зависимости от aiogram.
 Всё выполняется в памяти; на диск ничего не пишется, метаданные не переносятся.
@@ -14,11 +14,13 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageOps
 from .config import (
     CRT_STEP,
     DEFAULT_CONTRAST,
+    DEFAULT_PALETTE_METHOD,
     DEFAULT_SATURATION,
     DEFAULT_SHARPNESS,
     GRID_MAX,
     GRID_MIN,
     MAX_IMAGE_SIDE,
+    PBR_STRENGTH,
     RESULT_MAX_SIDE,
     SOURCE_MAX_SIDE,
     STICKER_MAX_SIDE,
@@ -27,6 +29,7 @@ from .config import (
     WATERMARK_TEXT,
 )
 from .palettes import FIXED_PALETTES
+from .seams import make_seamless_tile
 from .state import Settings
 
 # размер сетки (px по большей стороне) для каждого уровня кнопки «размер пикселя»
@@ -47,12 +50,22 @@ def parse_grid(text: str) -> int | None:
 DITHER_STRENGTH = 64.0
 
 # режимы дизеринга и подписи кнопок
-DITHER_MODES: tuple[str, ...] = ("off", "fs", "atkinson", "bayer")
+DITHER_MODES: tuple[str, ...] = ("off", "fs", "atkinson", "bayer", "bayer4", "noise")
 DITHER_LABELS: dict[str, str] = {
     "off": "Выкл",
     "fs": "Флойд–Стейнберг",
     "atkinson": "Аткинсон",
     "bayer": "Байер 8×8",
+    "bayer4": "Байер 4×4",
+    "noise": "Шум IGN",
+}
+
+# методы построения палитры
+PALETTE_METHODS: tuple[str, ...] = ("kmeans", "median", "octree")
+PALETTE_METHOD_LABELS: dict[str, str] = {
+    "kmeans": "K-means",
+    "median": "Медианное сечение",
+    "octree": "Октодерево",
 }
 
 
@@ -65,6 +78,20 @@ def _bayer_matrix(size: int) -> np.ndarray:
 
 
 _BAYER_8 = _bayer_matrix(8)
+_BAYER_4 = _bayer_matrix(4)
+
+
+def _ign_noise(height: int, width: int, period: int = 64) -> np.ndarray:
+    """Интерливированный градиентный шум: органичнее регулярного Байера.
+
+    Периодичен по period, поэтому не создаёт нового шва на тайле.
+    """
+    yy, xx = np.mgrid[0:height, 0:width]
+    xx = xx % period
+    yy = yy % period
+    value = np.sin(0.06711056 * xx + 0.00583715 * yy) * 43758.5453
+    value = 52.9829189 * (value - np.floor(value))
+    return value - np.floor(value)
 
 
 def _nearest_index(buf: np.ndarray, palette: np.ndarray) -> np.ndarray:
@@ -83,9 +110,16 @@ def _apply_dither(pixels: np.ndarray, palette: np.ndarray, mode: str) -> np.ndar
     palette = np.asarray(palette, dtype=np.float64)
     if mode == "fs" or mode == "atkinson":
         return _error_diffusion(pixels, palette, atkinson=(mode == "atkinson"))
-    if mode == "bayer":
+    if mode in ("bayer", "bayer4"):
         height, width = pixels.shape[:2]
-        tile = np.tile(_BAYER_8, (height // 8 + 1, width // 8 + 1))[:height, :width]
+        matrix = _BAYER_4 if mode == "bayer4" else _BAYER_8
+        step = matrix.shape[0]
+        tile = np.tile(matrix, (height // step + 1, width // step + 1))[:height, :width]
+        shifted = np.clip(pixels.astype(np.float64) + (tile - 0.5)[..., None] * DITHER_STRENGTH, 0, 255)
+        return palette[_nearest_index(shifted, palette)].astype(np.uint8)
+    if mode == "noise":
+        height, width = pixels.shape[:2]
+        tile = _ign_noise(height, width)
         shifted = np.clip(pixels.astype(np.float64) + (tile - 0.5)[..., None] * DITHER_STRENGTH, 0, 255)
         return palette[_nearest_index(shifted, palette)].astype(np.uint8)
     shifted = np.clip(pixels.astype(np.float64), 0, 255)
@@ -122,7 +156,10 @@ def _kmeans_palette(pixels: np.ndarray, k: int, iters: int = 12) -> tuple:
     rng = np.random.default_rng(0)
     if len(flat) > 8000:
         flat = flat[rng.choice(len(flat), 8000, replace=False)]
-    k = max(2, min(k, len(np.unique(flat, axis=0)) or k))
+    unique_count = len(np.unique(flat, axis=0))
+    if unique_count <= 1:
+        return tuple(sorted({tuple(int(v) for v in c) for c in flat[:1]}))
+    k = max(2, min(k, unique_count, len(flat)))
     centers = flat[rng.choice(len(flat), k, replace=False)].astype(np.float64)
     for _ in range(iters):
         assign = np.argmin(((flat[:, None, :] - centers[None, :, :]) ** 2).sum(-1), axis=-1)
@@ -132,6 +169,33 @@ def _kmeans_palette(pixels: np.ndarray, k: int, iters: int = 12) -> tuple:
                 centers[j] = members.mean(axis=0)
     unique = {tuple(int(v) for v in c) for c in np.clip(centers, 0, 255).round()}
     return tuple(sorted(unique))
+
+
+def _palette_from_pixels(pixels: np.ndarray, n_colors: int, method: str = DEFAULT_PALETTE_METHOD) -> tuple:
+    """Построить палитру из пикселей: k-means, медианное сечение или октодерево."""
+    flat = np.asarray(pixels, dtype=np.uint8).reshape(-1, 3)
+    n_colors = max(2, min(64, int(n_colors)))
+    if len(flat) == 0:
+        return ((0, 0, 0),)
+    unique = np.unique(flat, axis=0)
+    if len(unique) <= n_colors:
+        return tuple(tuple(int(v) for v in row) for row in unique)
+    if method not in PALETTE_METHODS:
+        method = "kmeans"
+    if method == "kmeans":
+        return _kmeans_palette(flat, n_colors)
+    mode = Image.Quantize.FASTOCTREE if method == "octree" else Image.Quantize.MEDIANCUT
+    # PIL ждёт одно изображение; пиксели раскладываем в строку
+    strip = Image.fromarray(flat.reshape(1, -1, 3), "RGB")
+    quantized = strip.quantize(colors=n_colors, method=mode, dither=Image.Dither.NONE)
+    palette = quantized.getpalette() or []
+    used = sorted(set(np.asarray(quantized).reshape(-1).tolist()))
+    colors = []
+    for index in used:
+        rgb = palette[index * 3:index * 3 + 3]
+        if len(rgb) == 3:
+            colors.append(tuple(int(c) for c in rgb))
+    return tuple(dict.fromkeys(colors)) or ((0, 0, 0),)
 
 
 class PixelArtError(Exception):
@@ -203,6 +267,7 @@ def make_pixel_art(
     pixel_size: str = "medium",
     custom_grid: int | None = None,
     palette: str = "auto",
+    palette_method: str = DEFAULT_PALETTE_METHOD,
     n_colors: int = 16,
     dither: str = "off",
     contrast: float = DEFAULT_CONTRAST,
@@ -280,14 +345,14 @@ def make_pixel_art(
         rgb_grid = make_seamless(rgb_grid, seamless)
         if not solid.all():
             weight = make_seamless(solid.astype(np.float64)[..., None], seamless)[..., 0]
-            solid = weight >= 0.5
+            solid = weight >= 128.0
 
     # 7) квантизация (палитру строим только по видимым пикселям)
     visible = rgb_grid if solid.all() else rgb_grid[solid]
     if len(visible) == 0:
         visible = rgb_grid
     if palette == "auto":
-        palette_colors = _kmeans_palette(visible[:, None, :].astype(np.uint8), n_colors)
+        palette_colors = _palette_from_pixels(visible, n_colors, palette_method)
     elif palette != "custom":
         palette_colors = FIXED_PALETTES[palette]
     pal = np.asarray(palette_colors, dtype=np.uint8)
@@ -375,7 +440,9 @@ def _sweep_forward(seed: np.ndarray, cand: np.ndarray, step: np.ndarray) -> np.n
     там, где в следующий пиксель можно зайти от предыдущего (step)."""
     width = cand.shape[1]
     starts = cand.copy()
-    starts[:, 1:] &= ~step  # новый отрезок начинается там, откуда нельзя зайти слева
+    # новый отрезок — там, где слева нет кандидата или нельзя перейти:
+    # иначе заливка «перепрыгивает» объект по строке и выедает замкнутые дыры
+    starts[:, 1:] = cand[:, 1:] & ~(cand[:, :-1] & step)
     columns = np.arange(width, dtype=np.int32)[None, :]
     start_at = np.maximum.accumulate(np.where(starts, columns, 0), axis=1)
     counts = np.cumsum((seed & cand).astype(np.int32), axis=1)
@@ -397,7 +464,7 @@ def _sweep(seed: np.ndarray, cand: np.ndarray, step: np.ndarray, axis: int, forw
 
 
 def _flood(cand: np.ndarray, step_h: np.ndarray | None = None, step_v: np.ndarray | None = None,
-           max_cycles: int = 8) -> np.ndarray:
+           max_cycles: int = 64) -> np.ndarray:
     """Заливка от края кадра (4-связность).
 
     step_h[y, x] / step_v[y, x] — можно ли зайти в пиксель справа / снизу
@@ -451,6 +518,23 @@ def _bg_candidate(arr: np.ndarray, bg: np.ndarray, tolerance: float):
     )
 
 
+def _clean_fringe(mask: np.ndarray, arr: np.ndarray, bg: np.ndarray, tolerance: float) -> np.ndarray:
+    """Съесть 1–2 px антиалиасной каймы вокруг объекта.
+
+    Заливка от края иногда останавливается на сглаженном пикселе, и после
+    уменьшения вокруг спрайта остаётся белая рамка. Пиксели в 1–2 px от маски,
+    близкие к цвету фона, докрашиваются в фон.
+    """
+    if not mask.any():
+        return mask
+    ring = _dilate(_dilate(mask)) & ~mask
+    if not ring.any():
+        return mask
+    dist = np.sqrt(((arr - bg) ** 2).sum(axis=2))
+    limit = max(56.0, tolerance * 1.8)
+    return mask | (ring & (dist <= limit))
+
+
 def _background_mask(arr: np.ndarray) -> tuple[np.ndarray, float]:
     """Маска фона кадра (True — фон) и её доля.
 
@@ -482,10 +566,18 @@ def _background_mask(arr: np.ndarray) -> tuple[np.ndarray, float]:
             break
         tolerance, coverage = candidate, grown
     flooded = _flood(*_bg_candidate(arr, bg, tolerance))
-    share = float(flooded.mean())
-    if share < _MIN_BG_COVERAGE or share > 0.985:  # фона нет либо съелось всё
+    raw_share = float(flooded.mean())
+    # порог проверяем до чистки каймы: иначе случайный шум у края может
+    # дотянуть «фон» до минимальной доли и вырезать кусок сцены
+    if raw_share < _MIN_BG_COVERAGE or raw_share > 0.985:
         flooded = np.zeros(arr.shape[:2], dtype=bool)
         share = 0.0
+    else:
+        flooded = _clean_fringe(flooded, arr, bg, tolerance)
+        share = float(flooded.mean())
+        if share > 0.985:  # чистка съела всё
+            flooded = np.zeros(arr.shape[:2], dtype=bool)
+            share = 0.0
     _bg_mask_cache[key] = (flooded, share)
     while len(_bg_mask_cache) > 64:
         _bg_mask_cache.popitem(last=False)
@@ -613,41 +705,23 @@ def square_crop(img: Image.Image) -> Image.Image:
 def make_seamless(arr: np.ndarray, mode: str) -> np.ndarray:
     """Сделать тайл бесшовным на уровне сетки (до квантизации и дизеринга).
 
-    blend: циклический сдвиг на полширины/полвысоты (np.roll) + блендинг
-    радиальной маской — края гарантированно совпадают с противоположными.
-    mirror: четверть отражается в 2×2 (калейдоскоп — для плитки/узоров).
-    off: без обработки.
+    Реализации — в bot/seams.py: blend (сдвиг+ромб), feather (узкий кросс-фейд),
+    cut (минимальный шов), periodic (спектральная периодизация), mirror,
+    auto (лучший из вариантов). off — без обработки.
     """
-    height, width = arr.shape[:2]
-    if mode == "blend":
-        rolled = np.roll(arr, (height // 2, width // 2), axis=(0, 1))
-        yy, xx = np.mgrid[0:height, 0:width]
-        # ромбовидная маска от краёв: на всех краевых рядах/столбцах ровно 0,
-        # поэтому шов гарантированно совпадает с противоположной стороной
-        dy = np.minimum(yy, height - 1 - yy) / (height / 2)
-        dx = np.minimum(xx, width - 1 - xx) / (width / 2)
-        mask = np.clip(np.minimum(dy, dx), 0.0, 1.0)[..., None]
-        return arr * mask + rolled * (1.0 - mask)
-    if mode == "mirror":
-        # половины берём с запасом: центральная ось отражается сама на себя
-        quarter = arr[: math.ceil(height / 2), : math.ceil(width / 2)]
-        top = np.concatenate([quarter, quarter[:, ::-1]], axis=1)[:, :width]
-        return np.concatenate([top, top[::-1, :]], axis=0)[:height]
     if mode == "off":
         return arr
-    raise ValueError(f"неизвестный режим бесшовности: {mode}")
+    if mode not in ("auto", "blend", "feather", "cut", "periodic", "mirror"):
+        raise ValueError(f"неизвестный режим бесшовности: {mode}")
+    return np.clip(make_seamless_tile(arr, mode), 0, 255)
 
 
-def shared_palette_from_grids(grids: list[np.ndarray], n_colors: int) -> tuple:
-    """Одна общая палитра mediancut'ом на ВСЕ тайлы пака — чтобы сочетались."""
+def shared_palette_from_grids(
+    grids: list[np.ndarray], n_colors: int, method: str = DEFAULT_PALETTE_METHOD
+) -> tuple:
+    """Одна общая палитра на ВСЕ тайлы пака — чтобы ассеты сочетались."""
     stacked = np.concatenate(grids, axis=0)
-    quantized = Image.fromarray(stacked, "RGB").quantize(
-        colors=n_colors, method=Image.Quantize.MEDIANCUT, dither=Image.Dither.NONE
-    )
-    palette = quantized.getpalette() or []
-    used = sorted(set(np.asarray(quantized).reshape(-1).tolist()))
-    colors = [tuple(int(v) for v in palette[i * 3 : i * 3 + 3]) for i in used]
-    return tuple(dict.fromkeys(colors))
+    return _palette_from_pixels(stacked.reshape(-1, 3), n_colors, method)
 
 
 def render_pack_tile(grid_arr: np.ndarray, palette: tuple, dither: str) -> np.ndarray:
@@ -763,33 +837,97 @@ def _enhance_details(img: Image.Image, clip: float = 2.0, tiles: int = 8) -> Ima
     return Image.fromarray(out.astype(np.uint8), "RGB")
 
 
-def normal_map(tile: np.ndarray, strength: float = 4.0) -> np.ndarray:
-    """Карта нормалей тайла из яркости (градиенты Собеля через np.gradient,
-    OpenGL-ориентация, Y+ вверх). Вход/выход — (n, n, 3) uint8."""
-    rgb = tile[..., :3].astype(np.float64) / 255.0
+def _wrap_blur(arr: np.ndarray, sigma: float) -> np.ndarray:
+    """Гауссово размытие с замыканием краёв (FFT) — не портит бесшовность."""
+    a = np.asarray(arr, dtype=np.float64)
+    if a.ndim == 3:
+        return np.stack([_wrap_blur(a[..., c], sigma) for c in range(a.shape[2])], axis=-1)
+    h, w = a.shape
+    sigma = max(0.8, float(sigma))
+    fy = np.fft.fftfreq(h)[:, None]
+    fx = np.fft.fftfreq(w)[None, :]
+    kernel = np.exp(-2 * (np.pi * sigma) ** 2 * (fy ** 2 + fx ** 2))
+    return np.real(np.fft.ifft2(np.fft.fft2(a) * kernel))
+
+
+def height_map(tile: np.ndarray, strength: float = 1.0) -> np.ndarray:
+    """Карта высот: высокочастотная яркость, нормированная в 0..255."""
+    rgb = np.asarray(tile, dtype=np.float64)[..., :3] / 255.0
     lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
-    d_row, d_col = np.gradient(lum)
-    nx = -d_col * strength
-    ny = -d_row * strength  # Y+ вверх: рост яркости вниз наклоняет вверх
-    nz = np.ones_like(nx)
+    n = min(lum.shape[:2])
+    height = _wrap_blur(lum, 2.0) - _wrap_blur(lum, max(4.0, n * 0.2))
+    lo, hi = np.percentile(height, [1, 99])
+    height = np.clip((height - lo) / max(hi - lo, 1e-9), 0, 1) * strength
+    return (np.clip(height, 0, 1) * 255).astype(np.uint8)
+
+
+def normal_map(tile: np.ndarray, strength: float = PBR_STRENGTH) -> np.ndarray:
+    """Карта нормалей из карты высот (OpenGL, Y+ вверх), края замкнуты."""
+    height = height_map(tile).astype(np.float64) / 255.0
+    gx = (np.roll(height, -1, axis=1) - np.roll(height, 1, axis=1)) * strength * 255.0
+    gy = (np.roll(height, -1, axis=0) - np.roll(height, 1, axis=0)) * strength * 255.0
+    nx, ny = -gx, -gy
+    nz = np.full_like(nx, 255.0 / max(strength, 1e-6))
     norm = np.sqrt(nx ** 2 + ny ** 2 + nz ** 2)
-    encoded = (np.dstack([nx, ny, nz]) / norm[..., None]) * 0.5 + 0.5
+    encoded = np.stack([nx / norm, ny / norm, nz / norm], axis=-1) * 0.5 + 0.5
     return (np.clip(encoded, 0, 1) * 255).astype(np.uint8)
 
 
-def build_autotile_set(grid_a: np.ndarray, grid_b: np.ndarray) -> list[np.ndarray]:
-    """16 blob-тайлов перехода B->A по битам 4 углов (TL, TR, BL, BR).
-    Тайлы смешаны по диагональным ramps, квантизация — на этапе пака."""
+def roughness_map(tile: np.ndarray) -> np.ndarray:
+    """Шероховатость: гладкие участки темнее, контрастные — светлее."""
+    rgb = np.asarray(tile, dtype=np.float64)[..., :3] / 255.0
+    lum = 0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]
+    n = min(lum.shape[:2])
+    relief = lum - _wrap_blur(lum, max(1.0, n * 0.12))
+    rough = np.clip(0.85 - relief * 3.0, 0.15, 0.95)
+    return (rough * 255).astype(np.uint8)
+
+
+def ao_map(tile: np.ndarray) -> np.ndarray:
+    """Ambient occlusion из карты высот: впадины темнее, выступы светлее."""
+    height = height_map(tile).astype(np.float64) / 255.0
+    n = min(height.shape)
+    occlusion = np.clip((_wrap_blur(height, max(1.0, n * 0.12)) - height) * 2.5, 0, 0.85)
+    return ((1.0 - occlusion) * 255).astype(np.uint8)
+
+
+def pbr_maps(tile: np.ndarray) -> dict[str, np.ndarray]:
+    """Полный набор карт для 2D-освещения: normal, height, roughness, ao."""
+    return {
+        "normal": normal_map(tile),
+        "height": height_map(tile),
+        "roughness": roughness_map(tile),
+        "ao": ao_map(tile),
+    }
+
+
+def build_autotile_set(
+    grid_a: np.ndarray, grid_b: np.ndarray, style: str = "corner"
+) -> list[np.ndarray]:
+    """16 тайлов перехода B->A; bits — 4 стороны/угла, по умолчанию углы.
+
+    corner: TL, TR, BL, BR — диагональные ramp'ы (blob-схема);
+    edge:   top, right, bottom, left — линейные ramp'ы (Wang-схема).
+    Квантизация и общая палитра — на этапе пака.
+    """
     n = grid_a.shape[0]
     yy, xx = np.mgrid[0:n, 0:n]
     tx = xx / max(1, n - 1)
     ty = yy / max(1, n - 1)
-    ramps = {
-        0: 1 - np.maximum(tx, ty),            # TL
-        1: 1 - np.maximum(1 - tx, ty),        # TR
-        2: 1 - np.maximum(tx, 1 - ty),        # BL
-        3: 1 - np.maximum(1 - tx, 1 - ty),    # BR
-    }
+    if style == "edge":
+        ramps = {
+            0: 1 - ty,          # top
+            1: tx,              # right
+            2: ty,              # bottom
+            3: 1 - tx,          # left
+        }
+    else:
+        ramps = {
+            0: 1 - np.maximum(tx, ty),            # TL
+            1: 1 - np.maximum(1 - tx, ty),        # TR
+            2: 1 - np.maximum(tx, 1 - ty),        # BL
+            3: 1 - np.maximum(1 - tx, 1 - ty),    # BR
+        }
     tiles = []
     for bits in range(16):
         weight = np.zeros((n, n))
@@ -801,18 +939,21 @@ def build_autotile_set(grid_a: np.ndarray, grid_b: np.ndarray) -> list[np.ndarra
     return tiles
 
 
-def extract_frames(data: bytes, max_frames: int = 12) -> list[Image.Image]:
-    """Раскадровать GIF/WebP (Pillow) или MP4 (imageio) — до max_frames
-    кадров, выбранных равномерно по всей длительности."""
+def extract_animation(data: bytes, max_frames: int = 12) -> tuple[list[Image.Image], list[int]]:
+    """Раскадровать GIF/WebP/MP4: кадры (равномерно по длительности) и их
+    длительности в миллисекундах. Для видео длительность оценивается по FPS.
+    """
     try:
         img = Image.open(io.BytesIO(data))
         if getattr(img, "is_animated", False) and img.n_frames > 1:
             indices = np.linspace(0, img.n_frames - 1, min(img.n_frames, max_frames)).astype(int)
-            frames = []
+            frames: list[Image.Image] = []
+            durations: list[int] = []
             for index in indices:
                 img.seek(int(index))
+                durations.append(int(img.info.get("duration", 100) or 100))
                 frames.append(_flatten_to_rgb(img.copy(), keep_alpha=True).convert("RGB"))
-            return frames
+            return frames, durations
     except UnsupportedMediaError:
         raise
     except Exception:
@@ -828,13 +969,19 @@ def extract_frames(data: bytes, max_frames: int = 12) -> list[Image.Image]:
         if not collected:
             raise UnsupportedMediaError("кадры не найдены")
         pick = np.linspace(0, len(collected) - 1, min(max_frames, len(collected))).astype(int)
-        return [Image.fromarray(np.asarray(collected[i]), "RGB") for i in pick]
+        frames = [Image.fromarray(np.asarray(collected[i]), "RGB") for i in pick]
+        return frames, [100] * len(frames)
     except ImportError as exc:
         raise UnsupportedMediaError("модуль imageio не установлен") from exc
     except UnsupportedMediaError:
         raise
     except Exception as exc:
         raise UnsupportedMediaError("не удалось раскадровать") from exc
+
+
+def extract_frames(data: bytes, max_frames: int = 12) -> list[Image.Image]:
+    """Совместимость: только кадры без длительностей."""
+    return extract_animation(data, max_frames)[0]
 
 
 def build_sprite_sheet(
@@ -944,6 +1091,7 @@ def _render_params(settings: Settings, custom_palette: tuple | None) -> dict:
         pixel_size=settings.pixel_size,
         custom_grid=settings.custom_grid,
         palette=settings.palette,
+        palette_method=settings.palette_method,
         n_colors=settings.n_colors,
         dither=settings.dither,
         contrast=settings.contrast,
