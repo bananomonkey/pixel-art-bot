@@ -42,6 +42,7 @@ class SpriteSettings:
     outline: str = "dark"  # off | dark | volume
     padding: int = 8
     scales: tuple[int, ...] = SPRITE_SCALES
+    extended: bool = False  # extras/: PBR-карты и палитра
 
     def palette_label(self) -> str:
         if self.palette == "auto":
@@ -158,11 +159,12 @@ def build_sprite_bundle(
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, payload in entries.items():
             archive.writestr(name, payload)
-        for map_name, map_arr in maps.items():
-            archive.writestr(f"sprite_{map_name}.png", _png(map_arr))
-        archive.writestr("palette.gpl", _gpl(palette, "asset-forge-sprite"))
-        archive.writestr("palette.hex", _hex(palette))
-        archive.writestr("palette.json", _palette_json(palette))
+        if settings.extended:
+            for map_name, map_arr in maps.items():
+                archive.writestr(f"extras/maps/sprite_{map_name}.png", _png(map_arr))
+            archive.writestr("extras/palette.gpl", _gpl(palette, "asset-forge-sprite"))
+            archive.writestr("extras/palette.hex", _hex(palette))
+            archive.writestr("extras/palette.json", _palette_json(palette))
         manifest = {
             "format": "asset-forge/sprite",
             "version": 1,
@@ -172,18 +174,24 @@ def build_sprite_bundle(
             "pivot": [0.5, 0.5],
             "scales": list(settings.scales),
             "outline": settings.outline,
-            "palette": settings.palette,
+            "palette_mode": settings.palette,
             "palette_method": settings.palette_method,
             "dither": settings.dither,
-            "files": list(entries) + [f"sprite_{name}.png" for name in maps],
+            "extended": settings.extended,
+            "palette": [f"#{r:02X}{g:02X}{b:02X}" for r, g, b in palette],
+            "files": list(entries)
+            + (["extras/maps/sprite_" + name + ".png" for name in maps]
+               if settings.extended else []),
         }
         archive.writestr("sprite.json", json.dumps(manifest, ensure_ascii=False, indent=1))
         archive.writestr(
             "README.txt",
             "Asset Forge sprite\n"
             "sprite_<w>x<h>.png — native RGBA, @2x/@4x/@8x — NEAREST upscales.\n"
-            "sprite_normal/height/roughness/ao.png — PBR maps.\n"
-            "palette.gpl/.hex/.json, sprite.json — metadata.\n",
+            "sprite.json — pivot, scales, palette.\n"
+            + ("extras/maps/ — normal/height/roughness/ao; extras/palette.*\n"
+               if settings.extended else
+               "Advanced PBR maps are off; enable extended in /packset.\n"),
         )
 
     preview = _checker_preview(rgba, scale=max(1, 512 // max(rgba.shape[:2])))
@@ -334,6 +342,7 @@ def build_quick_asset(
     palette_method: str = "kmeans",
     dither: str = "off",
     variants: int = 1,
+    extended: bool = False,
 ) -> tuple[bytes, bytes]:
     """Один тап: одно фото -> готовый ассет-пак с картами и палитрой."""
     if seam not in SEAM_MODES:
@@ -345,5 +354,6 @@ def build_quick_asset(
         palette_method=palette_method,
         dither=dither,
         variants=variants,
+        extended=extended,
     )
     return build_asset_pack([(None, source)], settings)

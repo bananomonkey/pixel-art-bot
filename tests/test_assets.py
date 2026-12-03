@@ -60,52 +60,64 @@ def test_session_ttl_is_long_by_default():
 
 def test_pack_archive_has_maps_metadata_and_tileset():
     zip_bytes, preview = build_asset_pack(
-        [(None, _photo())], PackSettings(grid=32, seam="auto")
+        [(None, _photo())], PackSettings(grid=32, seam="auto", extended=True)
     )
     archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
     names = archive.namelist()
     for suffix in (
-        "tile_01_32x32.png",
-        "tile_01_normal.png",
-        "tile_01_height.png",
-        "tile_01_roughness.png",
-        "tile_01_ao.png",
-        "tile_01_4x4.png",
-        "palette.gpl",
-        "palette.hex",
-        "palette.json",
-        "tileset.tiled.json",
-        "manifest.json",
+        "tileset.png",
+        "tileset.tsx",
+        "tileset.json",
+        "extras/tiles/tile_01_32x32.png",
+        "extras/maps/tile_01_normal.png",
+        "extras/maps/tile_01_height.png",
+        "extras/maps/tile_01_roughness.png",
+        "extras/maps/tile_01_ao.png",
+        "extras/color/tile_01_4x4.png",
+        "extras/palette.gpl",
+        "extras/palette.hex",
+        "extras/palette.json",
+        "extras/manifest.json",
         "README.txt",
     ):
         assert suffix in names, suffix
-    manifest = json.loads(archive.read("manifest.json"))
+    manifest = json.loads(archive.read("extras/manifest.json"))
     assert manifest["grid"] == 32 and manifest["seam"] == "auto"
     assert manifest["tiles"][0]["maps"]["normal"].endswith("_normal.png")
-    tiled = json.loads(archive.read("tileset.tiled.json"))
+    tiled = json.loads(archive.read("tileset.json"))
     assert tiled["type"] == "tileset" and tiled["tilewidth"] == 32
     assert Image.open(io.BytesIO(preview)).size[0] > 0
 
 
 def test_maps_are_wrap_safe_and_correct_modes():
-    zip_bytes, _ = build_asset_pack([(None, _photo())], PackSettings(grid=32))
+    zip_bytes, _ = build_asset_pack(
+        [(None, _photo())], PackSettings(grid=32, extended=True)
+    )
     archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    normal = Image.open(io.BytesIO(archive.read("tile_01_normal.png")))
-    height = Image.open(io.BytesIO(archive.read("tile_01_height.png")))
+    normal = Image.open(io.BytesIO(archive.read("extras/maps/tile_01_normal.png")))
+    height = Image.open(io.BytesIO(archive.read("extras/maps/tile_01_height.png")))
     assert normal.mode == "RGB" and height.mode == "L"
 
 
 def test_sprite_bundle_has_scales_transparency_and_maps():
-    zip_bytes, preview = build_sprite_bundle(_object_photo(), SpriteSettings(grid=32))
+    zip_bytes, preview = build_sprite_bundle(
+        _object_photo(), SpriteSettings(grid=32, extended=True)
+    )
     archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
     names = archive.namelist()
-    maps = {"sprite_normal.png", "sprite_height.png", "sprite_roughness.png", "sprite_ao.png"}
+    maps = {
+        "extras/maps/sprite_normal.png",
+        "extras/maps/sprite_height.png",
+        "extras/maps/sprite_roughness.png",
+        "extras/maps/sprite_ao.png",
+    }
     base = [n for n in names if n.startswith("sprite_") and n.endswith(".png")
             and "@" not in n and n not in maps]
     assert len(base) == 1
     assert any("@2x" in n for n in names) and any("@8x" in n for n in names)
-    for suffix in ("sprite_normal.png", "sprite_height.png", "sprite_roughness.png",
-                   "sprite_ao.png", "sprite.json", "palette.gpl"):
+    for suffix in ("extras/maps/sprite_normal.png", "extras/maps/sprite_height.png",
+                   "extras/maps/sprite_roughness.png", "extras/maps/sprite_ao.png",
+                   "sprite.json", "extras/palette.gpl"):
         assert suffix in names
     sprite = np.asarray(Image.open(io.BytesIO(archive.read(base[0]))))
     assert sprite.shape[-1] == 4
@@ -143,7 +155,7 @@ def test_spritesheet_grid_layout():
 def test_quick_asset_one_photo():
     zip_bytes, preview = build_quick_asset(_photo(), grid=32, seam="auto")
     archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    assert "tile_01_32x32.png" in archive.namelist()
+    assert "tileset.png" in archive.namelist() and "tileset.tsx" in archive.namelist()
     assert Image.open(io.BytesIO(preview)).size[0] > 0
 
 
@@ -202,25 +214,43 @@ def test_autotile_archive_has_corner_map_and_json():
 
 def test_pack_variants_produce_distinct_tiles():
     zip_bytes, _ = build_asset_pack(
-        [(None, _photo())], PackSettings(grid=32, seam="random", variants=2)
+        [(None, _photo())], PackSettings(grid=32, seam="random", variants=2, extended=True)
     )
     archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    names = [n for n in archive.namelist() if n.endswith("_32x32.png")]
-    assert names == ["tile_01_v1_32x32.png", "tile_01_v2_32x32.png"]
+    names = [n for n in archive.namelist()
+             if n.startswith("extras/tiles/") and n.endswith("_32x32.png")]
+    assert names == [
+        "extras/tiles/tile_01_v1_32x32.png",
+        "extras/tiles/tile_01_v2_32x32.png",
+    ]
     first = np.asarray(Image.open(io.BytesIO(archive.read(names[0]))))
     second = np.asarray(Image.open(io.BytesIO(archive.read(names[1]))))
     assert not np.array_equal(first, second)
-    manifest = json.loads(archive.read("manifest.json"))
+    manifest = json.loads(archive.read("extras/manifest.json"))
     assert manifest["variants"] == 2
 
 
 def test_autotile_variants_multiply_tile_count():
     zip_bytes, _ = build_asset_pack(
         [(None, _photo(seed=1)), (None, _photo(seed=2))],
-        PackSettings(grid=32, seam="off", autotile=True, variants=2),
+        PackSettings(grid=32, seam="off", autotile=True, variants=2, extended=True),
     )
     archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
-    names = [n for n in archive.namelist() if n.startswith("blob_") and n.endswith("_32x32.png")]
+    names = [n for n in archive.namelist()
+             if n.startswith("extras/tiles/blob_") and n.endswith("_32x32.png")]
     assert len(names) == 32
     meta = json.loads(archive.read("autotile.json"))
     assert meta["variants"] == 2 and len(meta["tiles"]) == 32
+
+
+def test_simple_sprite_has_no_maps_until_extended():
+    simple, _ = build_sprite_bundle(_object_photo(), SpriteSettings(grid=32))
+    names = zipfile.ZipFile(io.BytesIO(simple)).namelist()
+    assert "sprite.json" in names
+    assert not any("normal" in name for name in names)
+    assert not any(name.startswith("extras/") for name in names)
+    extended, _ = build_sprite_bundle(
+        _object_photo(), SpriteSettings(grid=32, extended=True)
+    )
+    names = zipfile.ZipFile(io.BytesIO(extended)).namelist()
+    assert "extras/maps/sprite_normal.png" in names

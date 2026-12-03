@@ -1,8 +1,9 @@
 """Хэндлеры aiogram 3.x: фото/GIF -> игровые ассеты, спрайты и тайлы.
 
 Сценарий по умолчанию: пришло фото -> превью с кнопками, один тап по
-«Собрать ассет» отдаёт ZIP с бесшовным тайлом, PBR-картами, палитрой и
-метаданными. Режимы «Быстрый ассет», «Спрайт» и «Спрайт-лист» собирают
+«Собрать ассет» отдаёт ZIP с бесшовным атласом и TSX/JSON для Tiled и
+NotTiled. PBR-карты, палитра и отдельные тайлы — в extras/ по кнопке
+«Расширенный». Режимы «Быстрый ассет», «Спрайт» и «Спрайт-лист» собирают
 архив сразу после присланного файла. Всё в памяти, на диск не пишется.
 """
 
@@ -135,8 +136,8 @@ TEXT_COLORS_MIN = "Минимум — 8 цветов"
 TEXT_PACK_DONE = "Ассет готов"
 
 QUICK_HINTS = {
-    "asset": "⚡ Быстрый ассет: пришли фото — сразу соберу бесшовный тайл с картами и палитрой.",
-    "sprite": "🖼 Спрайт: пришли фото — вырежу фон, пикселизую и отдам PNG 1×–8× с картами.",
+    "asset": "⚡ Быстрый ассет: пришли фото — сразу соберу tileset.png + TSX/JSON для Tiled/NotTiled.",
+    "sprite": "🖼 Спрайт: пришли фото — вырежу фон, пикселизую и отдам PNG 1×–8×.",
     "sheet": "🎞 Спрайт-лист: пришли GIF или MP4 — соберу ленту кадров с JSON для движка.",
 }
 
@@ -192,8 +193,9 @@ async def cmd_start(message: Message) -> None:
     await message.answer(
         "🎮 Asset Forge — генератор игровых ассетов.\n\n"
         "Фото → бесшовные текстуры, спрайты и тайлсеты. GIF/MP4 → спрайт-листы.\n"
-        "В каждом архиве: PNG нативного размера, normal/height/roughness/AO, "
-        "палитра и метаданные для Tiled/Unity/Godot.\n\n"
+        "По умолчанию — простой набор для Tiled/NotTiled: tileset.png + "
+        "tileset.tsx и tileset.json. PBR-карты и палитра — по кнопке "
+        "«Расширенный» в /packset.\n\n"
         "Начни с одной кнопки — дальше просто пришли файл.\n"
         "Сессия хранения исходников: " + str(SESSION_TTL_HOURS) + " ч.",
         reply_markup=_start_keyboard(),
@@ -204,17 +206,19 @@ async def cmd_start(message: Message) -> None:
 async def cmd_help(message: Message) -> None:
     await message.answer(
         "Быстрый старт (один тап):\n"
-        "⚡ Быстрый ассет — фото → ZIP с бесшовным тайлом и PBR-картами.\n"
+        "⚡ Быстрый ассет — фото → ZIP с бесшовным атласом и TSX/JSON.\n"
         "🖼 Спрайт — фото → вырезанный спрайт PNG 1×/2×/4×/8×.\n"
         "🎞 Спрайт-лист — GIF/MP4 → лента кадров + JSON.\n"
         "📦 Пак — несколько фото → общий тайлсет.\n\n"
         "Под результатом:\n"
-        "📦 Собрать ассет — архив из текущей картинки.\n"
+        "📦 Собрать ассет — архив с tileset.png + tileset.tsx/.json.\n"
         "🧵 Швы — 9 технологий: авто, рандом, пэчворк, блендинг, кросс-фейд, "
         "мин-шов, периодизация, зеркало, выкл. Зеркало намеренно симметрично; "
         "рандом и quilting убирают заметный повтор.\n"
         "🎨 Палитры — Авто, Game Boy, NES, PICO-8, C64, Ч/Б, 1-bit, ZX, "
         "Sweetie, CGA, Свои; метод: K-means, медианное сечение, октодерево.\n"
+        "🧪 /packset → «Расширенный пак»: PBR normal/height/roughness/ao, "
+        "палитра, отдельные тайлы и manifest в extras/.\n"
         "🎛 Дизеринг — FS, Аткинсон, Байер 8×8/4×4, шум IGN.\n"
         "🖼 Кадр — вырезать фон, объект крупно, отступ, проверка стыков 3×3.\n\n"
         "Команды: /quick, /sprite, /sheet, /pack, /packdone, /packset, "
@@ -324,6 +328,8 @@ async def cmd_autotile(message: Message) -> None:
     await message.answer(
         "🧩 Авто-тайлы включены. Пришли ровно 2 фото-текстуры (A и B) — "
         "получишь 16 переходов, карту 4×4 и autotile.json.\n"
+        "ВЛ = верхний левый, ВП = верхний правый, НЛ = нижний левый, "
+        "НП = нижний правый.\n"
         "/packdone — собрать, /packset — стиль (углы/стороны)."
     )
 
@@ -735,6 +741,7 @@ async def _process_quick(
                 dither=settings.dither,
                 outline=(fav.outline if fav and fav.outline != "off" else "dark"),
                 padding=8,
+                extended=settings.extended,
             )
             async with _jobs:
                 zip_bytes, preview = await asyncio.to_thread(
@@ -743,7 +750,8 @@ async def _process_quick(
             filename = f"sprite_{settings.grid}px.zip"
             caption = (
                 f"🖼 Спрайт {sprite_settings.grid}px · вырезан фон · "
-                "PNG 1×/2×/4×/8× + normal/height/roughness/AO + палитра"
+                "PNG 1×/2×/4×/8×"
+                + (" + PBR-карты и палитра в extras/" if settings.extended else "")
             )
         else:
             async with _jobs:
@@ -756,11 +764,12 @@ async def _process_quick(
                     palette_method=settings.palette_method,
                     dither=settings.dither,
                     variants=settings.variants,
+                    extended=settings.extended,
                 )
             filename = f"asset_pack_{settings.grid}px.zip"
             caption = (
                 f"📦 Ассет {settings.grid}×{settings.grid} · шов: {settings.seam_label()} · "
-                "PNG + normal/height/roughness/AO + палитра + Tiled JSON"
+                "tileset.png + TSX/JSON для Tiled/NotTiled"
             )
         await bot.send_document(
             chat_id=message.chat.id,
@@ -1299,6 +1308,15 @@ async def cb_quick_action(callback: CallbackQuery, bot: Bot) -> None:
         await callback.answer()
         await cmd_help(callback.message)
         return
+    if action == "extended":
+        settings = pack_settings.get(uid) or PackSettings()
+        settings.extended = not settings.extended
+        pack_settings.put(uid, settings)
+        await callback.answer(
+            "Расширенный пак: вкл — PBR/palette/отдельные тайлы в extras/"
+            if settings.extended else "Расширенный пак: выкл — только Tiled/NotTiled атлас"
+        )
+        return
 
     loaded = _load(callback)
     if loaded is None:
@@ -1319,6 +1337,7 @@ async def cb_quick_action(callback: CallbackQuery, bot: Bot) -> None:
                 palette_method=settings.palette_method,
                 dither=settings.dither,
                 outline=entry.settings.outline if entry.settings.outline != "off" else "dark",
+                extended=settings.extended,
             )
             async with _jobs:
                 zip_bytes, preview = await asyncio.to_thread(
@@ -1326,7 +1345,8 @@ async def cb_quick_action(callback: CallbackQuery, bot: Bot) -> None:
                 )
             filename = f"sprite_{settings.grid}px.zip"
             caption = (
-                f"🖼 Спрайт {settings.grid}px · PNG 1×/2×/4×/8× + PBR-карты + палитра"
+                f"🖼 Спрайт {settings.grid}px · PNG 1×/2×/4×/8×"
+                + (" + PBR-карты и палитра в extras/" if settings.extended else "")
             )
         else:
             async with _jobs:
@@ -1336,7 +1356,7 @@ async def cb_quick_action(callback: CallbackQuery, bot: Bot) -> None:
             filename = f"asset_pack_{settings.grid}px.zip"
             caption = (
                 f"📦 Ассет {settings.grid}×{settings.grid} · шов: {settings.seam_label()} · "
-                "PNG + normal/height/roughness/AO + палитра + Tiled JSON"
+                "tileset.png + TSX/JSON для Tiled/NotTiled"
             )
         await bot.send_document(
             chat_id=chat_id,
@@ -1483,7 +1503,7 @@ async def cmd_packdone(message: Message, bot: Bot) -> None:
             f"📦 {f'{16 * settings.variants} авто-тайлов (карта 4×4)' if settings.autotile and len(sources) == 2 else f'{len(sources) * settings.variants} тайлов'} · "
             f"{settings.grid}×{settings.grid} · бесшовность: {settings.seam_label()} · "
             f"{settings.palette_label()} · вариантов: {settings.variants} · "
-            f"дизеринг: {settings.dither_label()} · PBR-карты, 4×4, .gpl/.hex"
+            f"Tiled/NotTiled атлас · расширенный: {'вкл (extras/)' if settings.extended else 'выкл'}"
         ),
     )
     await bot.send_photo(
@@ -1523,7 +1543,9 @@ def _pack_text(settings: PackSettings) -> str:
         f"Дизеринг: {settings.dither_label()}\n"
         f"Авто-тайлы: {('16 переходов, ' + ('углы' if settings.autotile_style == 'corner' else 'стороны')) if settings.autotile else 'выкл'}\n"
         f"Варианты тайлов: {settings.variants} (случайный кроп; 1 = центр)\n"
-        "Авто-тайлы требуют ровно 2 фото; в архиве карта 4×4 и autotile.json.\n\n"
+        f"Расширенный пак: {'вкл (extras/)' if settings.extended else 'выкл'}\n"
+        "Авто-тайлы требуют ровно 2 фото; в архиве карта 4×4 и autotile.json.\n"
+        "В простом паке только tileset.png + tileset.tsx/.json для Tiled/NotTiled.\n\n"
         "Тайлы — квадратные PNG 1:1 натурального размера (без апскейла, "
         "движки масштабируют сами), бесшовные.\n"
         "/pack — начать, /packdone — собрать, /packcancel — отмена."
@@ -1578,9 +1600,14 @@ def _pack_keyboard(settings: PackSettings) -> InlineKeyboardMarkup:
         text=f"Варианты тайлов: {settings.variants}",
         callback_data="pk:variants",
     )]
+    extended_row = [InlineKeyboardButton(
+        text=f"Расширенный пак: {'вкл' if settings.extended else 'выкл'}",
+        callback_data="pk:extended",
+    )]
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            grid_row, *seam_rows, dither_row, method_row, style_row, variants_row, *palette_rows
+            grid_row, *seam_rows, dither_row, method_row, style_row,
+            variants_row, extended_row, *palette_rows
         ]
     )
 
@@ -1615,6 +1642,8 @@ async def cb_pack_set(callback: CallbackQuery) -> None:
         values = list(PACK_VARIANTS)
         index = values.index(settings.variants) if settings.variants in values else 0
         settings.variants = values[(index + 1) % len(values)]
+    elif len(parts) == 2 and parts[1] == "extended":
+        settings.extended = not settings.extended
     else:
         await callback.answer()
         return
@@ -1852,6 +1881,7 @@ def _keyboard(settings: Settings, view: str = "main") -> InlineKeyboardMarkup:
                  InlineKeyboardButton(text="📎 PNG", callback_data="download")],
                 [InlineKeyboardButton(text=_mark("🧩 Стикер 512", settings.sticker), callback_data="export:sticker"),
                  InlineKeyboardButton(text=_mark("💧 Водяной знак", settings.watermark), callback_data="export:watermark")],
+                [InlineKeyboardButton(text="🧪 Расширенный пак (PBR/palette)", callback_data="qa:extended")],
                 *back,
             ]
         )

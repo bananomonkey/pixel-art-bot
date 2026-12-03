@@ -26,7 +26,7 @@ async def _on_startup(bot: Bot) -> None:
         BotCommand(command="autotile", description="2 фото → 16 переходов A/B"),
         BotCommand(command="pack", description="Пак из нескольких фото"),
         BotCommand(command="packdone", description="Собрать пак (zip)"),
-        BotCommand(command="packset", description="Настройки ассетов: шов, размер, палитра"),
+        BotCommand(command="packset", description="Настройки: шов, палитра, варианты, extras"),
         BotCommand(command="packcancel", description="Отменить сессию пака"),
         BotCommand(command="tile", description="Один бесшовный тайл из фото"),
         BotCommand(command="palette", description="Своя палитра: hex или фото"),

@@ -10,10 +10,12 @@ ZIP с тайлами нативного размера, PBR-картами, п�
 
 import io
 import json
+import math
 import re
 import time
 import zipfile
 import zlib
+from xml.sax.saxutils import escape
 from dataclasses import dataclass
 
 import numpy as np
@@ -57,6 +59,7 @@ class PackSettings:
     autotile: bool = False
     autotile_style: str = "corner"  # corner | edge
     variants: int = 1  # 1..4 — сколько случайных кропов каждого исходника
+    extended: bool = False  # extras/: PBR, палитра, отдельные тайлы
 
     def palette_label(self) -> str:
         if self.palette == "auto":
@@ -159,6 +162,20 @@ def _tiled_tileset(entries: list[dict], grid: int) -> str:
 
 AUTOTILE_CORNERS = ("TL", "TR", "BL", "BR")
 AUTOTILE_EDGES = ("top", "right", "bottom", "left")
+AUTOTILE_HUMAN = {
+    "TL": "верхний левый",
+    "TR": "верхний правый",
+    "BL": "нижний левый",
+    "BR": "нижний правый",
+    "top": "верх",
+    "right": "право",
+    "bottom": "низ",
+    "left": "лево",
+}
+AUTOTILE_SHORT = {
+    "TL": "ВЛ", "TR": "ВП", "BL": "НЛ", "BR": "НП",
+    "top": "В", "right": "П", "bottom": "Н", "left": "Л",
+}
 
 
 def autotile_metadata(bits: int, style: str = "corner") -> dict:
@@ -166,18 +183,44 @@ def autotile_metadata(bits: int, style: str = "corner") -> dict:
     names = AUTOTILE_CORNERS if style == "corner" else AUTOTILE_EDGES
     flags = {name: bool(bits >> index & 1) for index, name in enumerate(names)}
     bit_string = "".join("1" if flags[name] else "0" for name in names)
-    return {"index": bits, "bits": bit_string, "flags": flags, "order": list(names)}
+    return {
+        "index": bits,
+        "bits": bit_string,
+        "flags": flags,
+        "order": list(names),
+        "labels": {name: AUTOTILE_HUMAN.get(name, name) for name in names},
+    }
+
+
+def _font_for(size: int):
+    """Шрифт с кириллицей; если в системе нет TTF — стандартный и латиница."""
+    from PIL import ImageFont
+
+    for path in (
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+    ):
+        try:
+            return ImageFont.truetype(path, size), True
+        except OSError:
+            continue
+    return ImageFont.load_default(size=size), False
 
 
 def _autotile_preview(tiles: list[np.ndarray], grid: int, style: str = "corner") -> Image.Image:
-    """Карта 4×4 с подписями битов — сразу видно, где угловые переходы."""
+    """Карта 4×4 с понятными подписями ВЛ/ВП/НЛ/НП."""
     scale = max(1, 512 // (grid * 4))
     cell = grid * scale
     gap = 6
-    sheet = Image.new("RGB", (4 * cell + 5 * gap, 4 * cell + 5 * gap), (245, 245, 245))
-    from PIL import ImageDraw, ImageFont
+    font_size = max(9, cell // 7)
+    legend_h = font_size * 3 + 12
+    width = 4 * cell + 5 * gap
+    sheet = Image.new("RGB", (width, 4 * cell + 5 * gap + legend_h), (245, 245, 245))
+    from PIL import ImageDraw
 
-    font = ImageFont.load_default(size=max(9, cell // 7))
+    font, cyrillic = _font_for(font_size)
+    legend_font, _ = _font_for(max(9, font_size - 1))
     for index, tile in enumerate(tiles[:16]):
         row, col = divmod(index, 4)
         rgb = tile[..., :3]
@@ -190,15 +233,166 @@ def _autotile_preview(tiles: list[np.ndarray], grid: int, style: str = "corner")
         draw = ImageDraw.Draw(sheet)
         meta = autotile_metadata(index, style)
         active = [name for name, on in meta["flags"].items() if on]
-        short = {"top": "T", "right": "R", "bottom": "B", "left": "L"}
-        label = "+".join(short.get(name, name) for name in active) or "none"
-        if len(active) == 4:
-            label = "all"
+        if cyrillic:
+            label = "+".join(AUTOTILE_SHORT.get(name, name) for name in active) or "нет"
+            if len(active) == 4:
+                label = "все"
+        else:
+            label = "+".join(active) or "none"
+            if len(active) == 4:
+                label = "all"
         box = draw.textbbox((0, 0), label, font=font)
-        width, height = box[2] - box[0], box[3] - box[1]
-        draw.rectangle((x, y, x + width + 4, y + height + 4), fill=(20, 20, 20))
+        text_w, text_h = box[2] - box[0], box[3] - box[1]
+        draw.rectangle((x, y, x + text_w + 4, y + text_h + 4), fill=(20, 20, 20))
         draw.text((x + 2, y + 2), label, fill=(255, 255, 255), font=font)
+    draw = ImageDraw.Draw(sheet)
+    legend_y = 4 * cell + 5 * gap + 2
+    if cyrillic:
+        if style == "corner":
+            lines = [
+                "ВЛ = верхний левый   ВП = верхний правый",
+                "НЛ = нижний левый    НП = нижний правый",
+                "Подписи — какие углы относятся ко второму материалу",
+            ]
+        else:
+            lines = [
+                "В = верх   П = право   Н = низ   Л = лево",
+                "Подписи — какие стороны относятся ко второму материалу",
+            ]
+    else:
+        if style == "corner":
+            lines = [
+                "TL = top-left   TR = top-right",
+                "BL = bottom-left   BR = bottom-right",
+                "Labels show which corners use the second material",
+            ]
+        else:
+            lines = [
+                "T = top   R = right   B = bottom   L = left",
+                "Labels show which sides use the second material",
+            ]
+    for line_index, line in enumerate(lines):
+        draw.text((gap, legend_y + line_index * (font_size + 1)), line,
+                  fill=(30, 30, 30), font=legend_font)
     return sheet
+
+
+def _atlas_layout(count: int) -> tuple[int, int]:
+    """Колонки/ряды атласа: близко к квадрату, как в Tiled/NotTiled."""
+    if count <= 1:
+        return 1, 1
+    # до 8 тайлов — одна строка, чтобы не было пустых клеток; дальше квадрат
+    cols = count if count <= 8 else max(1, math.ceil(math.sqrt(count)))
+    rows = math.ceil(count / cols)
+    return cols, rows
+
+
+def _build_atlas(records: list[dict], grid: int, columns: int, rows: int) -> np.ndarray:
+    """Один tileset.png: RGBA-сетка тайлов без отступов и margin."""
+    atlas = np.zeros((rows * grid, columns * grid, 4), dtype=np.uint8)
+    for index, record in enumerate(records):
+        row, col = divmod(index, columns)
+        tile = record["rendered"]
+        rgb = tile[..., :3]
+        alpha = tile[..., 3] if tile.shape[-1] == 4 else np.full(tile.shape[:2], 255, np.uint8)
+        atlas[row * grid:(row + 1) * grid, col * grid:(col + 1) * grid, :3] = rgb
+        atlas[row * grid:(row + 1) * grid, col * grid:(col + 1) * grid, 3] = alpha
+    return atlas
+
+
+def _tile_properties(record: dict) -> list[tuple[str, str]]:
+    props = [
+        ("name", record["stem"]),
+        ("variant", str(record["variant"])),
+    ]
+    if record["autotile"]:
+        meta = record["autotile"]
+        active = [name for name, on in meta["flags"].items() if on]
+        props.append(("autotile_bits", meta["bits"]))
+        props.append(("autotile_corners", ",".join(active) or "none"))
+        props.append(("autotile_order", ",".join(meta["order"])))
+    return props
+
+
+def _tileset_tsx(records: list[dict], grid: int, columns: int, rows: int) -> str:
+    """TSX с одним изображением-атласом: открывается в Tiled и NotTiled."""
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (f'<tileset version="1.10" tiledversion="1.10.2" name="asset_forge" '
+         f'tilewidth="{grid}" tileheight="{grid}" tilecount="{len(records)}" '
+         f'columns="{columns}">'),
+        f' <image source="tileset.png" width="{columns * grid}" height="{rows * grid}"/>',
+    ]
+    for index, record in enumerate(records):
+        props = _tile_properties(record)
+        lines.append(f' <tile id="{index}">')
+        lines.append("  <properties>")
+        for name, value in props:
+            lines.append(
+                f'   <property name="{escape(name)}" value="{escape(value)}"/>'
+            )
+        lines.append("  </properties>")
+        lines.append(" </tile>")
+    lines.append("</tileset>")
+    return "\n".join(lines) + "\n"
+
+
+def _example_tmx(records: list[dict], grid: int) -> str:
+    """Мини-карта 8x8: открывается в Tiled/NotTiled и сразу показывает тайлы."""
+    count = max(1, len(records))
+    rows = []
+    for y in range(8):
+        row = []
+        for x in range(8):
+            row.append(str(((x + y) % count) + 1))
+        rows.append(",".join(row))
+    data = ",\n".join(rows)
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<map version="1.10" tiledversion="1.10.2" orientation="orthogonal" '
+        f'renderorder="right-down" width="8" height="8" tilewidth="{grid}" '
+        f'tileheight="{grid}" infinite="0" nextlayerid="2" nextobjectid="1">\n'
+        ' <tileset firstgid="1" source="tileset.tsx"/>\n'
+        ' <layer id="1" name="tiles" width="8" height="8">\n'
+        '  <data encoding="csv">\n'
+        f'{data}\n'
+        '  </data>\n'
+        ' </layer>\n'
+        '</map>\n'
+    )
+
+
+def _tileset_json(records: list[dict], grid: int, columns: int, rows: int) -> str:
+    """Tiled JSON-тайлсет с атласом (не image collection)."""
+    tiles = []
+    for index, record in enumerate(records):
+        tiles.append(
+            {
+                "id": index,
+                "properties": [
+                    {"name": name, "type": "string", "value": value}
+                    for name, value in _tile_properties(record)
+                ],
+            }
+        )
+    return json.dumps(
+        {
+            "type": "tileset",
+            "name": "asset_forge",
+            "tilewidth": grid,
+            "tileheight": grid,
+            "tilecount": len(records),
+            "columns": columns,
+            "margin": 0,
+            "spacing": 0,
+            "image": "tileset.png",
+            "imagewidth": columns * grid,
+            "imageheight": rows * grid,
+            "tiles": tiles,
+        },
+        ensure_ascii=False,
+        indent=1,
+    )
 
 
 def _variant_crop(img: Image.Image, seed: int, variant: int, total: int) -> Image.Image:
@@ -343,42 +537,19 @@ def build_asset_pack(
     entries: list[dict] = []
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for record in records:
-            base = record["stem"]
-            number = counts.get(base, 0) + 1
-            counts[base] = number
-            stem = base if number == 1 else f"{base}_{number}"
-            base_name = f"{stem}_{settings.grid}x{settings.grid}.png"
-            tile = record["rendered"]
-            archive.writestr(base_name, _png_bytes(tile))
-            rgb_tile = tile[..., :3]
-            maps = pbr_maps(rgb_tile)
-            map_names = {}
-            for map_name, map_arr in maps.items():
-                file_name = f"{stem}_{map_name}.png"
-                archive.writestr(file_name, _png_bytes(map_arr))
-                map_names[map_name] = file_name
-            cmap = Image.fromarray(rgb_tile, "RGB").resize((4, 4), Image.Resampling.BOX)
-            cmap_buf = io.BytesIO()
-            cmap.save(cmap_buf, "PNG", optimize=True)
-            archive.writestr(f"{stem}_4x4.png", cmap_buf.getvalue())
-            entries.append(
-                {
-                    "name": stem,
-                    "base": base_name,
-                    "variant": record["variant"],
-                    "maps": map_names,
-                    "color_4x4": f"{stem}_4x4.png",
-                    "seam_score_before": round(record["seam_before"], 5),
-                    "seam_score_after": round(record["seam_after"], 5),
-                    **({"autotile": record["autotile"]} if record["autotile"] else {}),
-                }
-            )
-
-        archive.writestr("palette.gpl", _gpl(palette))
-        archive.writestr("palette.hex", _hex(palette))
-        archive.writestr("palette.json", _palette_json(palette))
-        archive.writestr("tileset.tiled.json", _tiled_tileset(entries, settings.grid))
+        columns, rows = _atlas_layout(len(records))
+        atlas = _build_atlas(records, settings.grid, columns, rows)
+        archive.writestr("tileset.png", _png_bytes(atlas))
+        archive.writestr(
+            "tileset.tsx",
+            _tileset_tsx(records, settings.grid, columns, rows),
+        )
+        archive.writestr(
+            "tileset.json",
+            _tileset_json(records, settings.grid, columns, rows),
+        )
+        archive.writestr("example.tmx", _example_tmx(records, settings.grid))
+        autotile_entries: list[dict] = []
         if autotile:
             first_variant = [
                 record["rendered"] for record in records if record["variant"] == 1
@@ -389,6 +560,17 @@ def build_asset_pack(
             map_buffer = io.BytesIO()
             autotile_map.save(map_buffer, "PNG", optimize=True)
             archive.writestr("autotile_map.png", map_buffer.getvalue())
+            for tile_id, record in enumerate(records):
+                if not record["autotile"]:
+                    continue
+                autotile_entries.append(
+                    {
+                        **record["autotile"],
+                        "tile_id": tile_id,
+                        "variant": record["variant"],
+                        "file": "tileset.png",
+                    }
+                )
             archive.writestr(
                 "autotile.json",
                 json.dumps(
@@ -400,46 +582,127 @@ def build_asset_pack(
                             else AUTOTILE_EDGES
                         ),
                         "rule": "bits: 1 = край/угол относится ко второму материалу",
+                        "legend": {
+                            name: AUTOTILE_HUMAN.get(name, name)
+                            for name in (
+                                AUTOTILE_CORNERS
+                                if settings.autotile_style == "corner"
+                                else AUTOTILE_EDGES
+                            )
+                        },
                         "variants": variants,
                         "map": "autotile_map.png (вариант 1)",
-                        "tiles": [
-                            {
-                                **record["autotile"],
-                                "variant": record["variant"],
-                                "file": entry["base"],
-                            }
-                            for record, entry in zip(records, entries)
-                            if record["autotile"]
-                        ],
+                        "tiles": autotile_entries,
                     },
                     ensure_ascii=False,
                     indent=1,
                 ),
             )
-        manifest = {
-            "format": "asset-forge/pack",
-            "version": 1,
-            "grid": settings.grid,
-            "seam": settings.seam,
-            "seam_label": settings.seam_label(),
-            "palette": settings.palette,
-            "palette_method": settings.palette_method,
-            "dither": settings.dither,
-            "variants": variants,
-            "autotile": bool(autotile),
-            "autotile_style": settings.autotile_style if autotile else None,
-            "tiles": entries,
-        }
-        archive.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=1))
+
+        if settings.extended:
+            for record in records:
+                base = record["stem"]
+                number = counts.get(base, 0) + 1
+                counts[base] = number
+                stem = base if number == 1 else f"{base}_{number}"
+                tile = record["rendered"]
+                base_name = f"extras/tiles/{stem}_{settings.grid}x{settings.grid}.png"
+                archive.writestr(base_name, _png_bytes(tile))
+                rgb_tile = tile[..., :3]
+                maps = pbr_maps(rgb_tile)
+                map_names = {}
+                for map_name, map_arr in maps.items():
+                    file_name = f"extras/maps/{stem}_{map_name}.png"
+                    archive.writestr(file_name, _png_bytes(map_arr))
+                    map_names[map_name] = file_name
+                cmap = Image.fromarray(rgb_tile, "RGB").resize(
+                    (4, 4), Image.Resampling.BOX
+                )
+                cmap_buf = io.BytesIO()
+                cmap.save(cmap_buf, "PNG", optimize=True)
+                color_name = f"extras/color/{stem}_4x4.png"
+                archive.writestr(color_name, cmap_buf.getvalue())
+                entries.append(
+                    {
+                        "name": stem,
+                        "tile_id": len(entries),
+                        "base": base_name,
+                        "variant": record["variant"],
+                        "maps": map_names,
+                        "color_4x4": color_name,
+                        "seam_score_before": round(record["seam_before"], 5),
+                        "seam_score_after": round(record["seam_after"], 5),
+                        **(
+                            {"autotile": record["autotile"]}
+                            if record["autotile"]
+                            else {}
+                        ),
+                    }
+                )
+            # карта авто-тайлов тоже полезна в extras
+            if autotile:
+                archive.writestr(
+                    "extras/autotile_map.png",
+                    archive.read("autotile_map.png"),
+                )
+                archive.writestr(
+                    "extras/autotile.json",
+                    archive.read("autotile.json"),
+                )
+            archive.writestr("extras/palette.gpl", _gpl(palette))
+            archive.writestr("extras/palette.hex", _hex(palette))
+            archive.writestr("extras/palette.json", _palette_json(palette))
+            manifest = {
+                "format": "asset-forge/pack",
+                "version": 1,
+                "grid": settings.grid,
+                "seam": settings.seam,
+                "seam_label": settings.seam_label(),
+                "palette": settings.palette,
+                "palette_method": settings.palette_method,
+                "dither": settings.dither,
+                "variants": variants,
+                "autotile": bool(autotile),
+                "autotile_style": settings.autotile_style if autotile else None,
+                "tileset": {
+                    "image": "tileset.png",
+                    "columns": columns,
+                    "rows": rows,
+                    "tilecount": len(records),
+                    "tilewidth": settings.grid,
+                    "tileheight": settings.grid,
+                },
+                "tiles": entries,
+            }
+            archive.writestr(
+                "extras/manifest.json",
+                json.dumps(manifest, ensure_ascii=False, indent=1),
+            )
+            archive.writestr(
+                "extras/README.txt",
+                "Asset Forge extras\n"
+                "tiles/ — отдельные PNG каждого тайла\n"
+                "maps/ — normal, height, roughness, ao\n"
+                "color/ — 4x4 color map для миникарт и LOD\n"
+                "palette.* — палитра пака\n"
+                "manifest.json — полные метаданные\n",
+            )
+
         archive.writestr(
             "README.txt",
-            "Asset Forge pack\n"
-            f"grid: {settings.grid}x{settings.grid}\n"
-            f"seam: {settings.seam}\n"
-            f"variants: {variants}\n"
-            "files: <tile>_<grid>.png, <tile>_normal.png, <tile>_height.png,\n"
-            "       <tile>_roughness.png, <tile>_ao.png, <tile>_4x4.png\n"
-            "also: palette.gpl/.hex/.json, tileset.tiled.json, manifest.json\n",
+            "Asset Forge tileset\n"
+            f"tileset.png — атлас {len(records)} тайлов, {columns} колонок, "
+            f"клетка {settings.grid}x{settings.grid} px.\n"
+            "tileset.tsx — открой/импортируй в Tiled или NotTiled; размер клетки "
+            f"{settings.grid}.\n"
+            "tileset.json — Tiled JSON-тайлсет с тем же атласом.\n"
+            "example.tmx — мини-карта 8x8 для проверки импорта.\n"
+            "autotile_map.png / autotile.json — подсказка по угловым переходам "
+            "(если включены авто-тайлы).\n"
+            "\n"
+            "Это простой набор для Tiled/NotTiled: один PNG + TSX/JSON. "
+            "PBR-карты, палитра и отдельные тайлы лежат в extras/, если в "
+            "/packset включён расширенный режим.\n",
         )
 
     preview = (
@@ -451,6 +714,7 @@ def build_asset_pack(
         if autotile
         else mosaic_sheet(tiles)
     )
+
     preview_buffer = io.BytesIO()
     preview.save(preview_buffer, "PNG", optimize=True)
     return buffer.getvalue(), preview_buffer.getvalue()

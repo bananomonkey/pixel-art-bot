@@ -530,6 +530,9 @@ def test_pack_settings_panel(env):
     cq.data = "pk:variants"
     _run(handlers.cb_pack_set(cq))
     assert handlers.pack_settings.get(31).variants == 2
+    cq.data = "pk:extended"
+    _run(handlers.cb_pack_set(cq))
+    assert handlers.pack_settings.get(31).extended is True
 
 
 def test_photo_flow_end_to_end(env):
@@ -661,4 +664,20 @@ def test_autotile_command_enables_pack_mode():
     assert uid in handlers.pack_sessions
     assert handlers.pack_settings.get(uid).autotile is True
     handlers.pack_sessions.clear()
+    handlers.pack_settings.drop(uid)
+
+
+def test_extended_button_toggles_pack_setting():
+    uid = 993
+    handlers.pack_settings.drop(uid)
+    async def _answer(*args, **kwargs):
+        return None
+
+    cq = SimpleNamespace(
+        data="qa:extended",
+        from_user=SimpleNamespace(id=uid),
+        answer=_answer,
+    )
+    _run(handlers.cb_quick_action(cq, None))
+    assert handlers.pack_settings.get(uid).extended is True
     handlers.pack_settings.drop(uid)
