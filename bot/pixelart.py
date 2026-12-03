@@ -711,7 +711,7 @@ def make_seamless(arr: np.ndarray, mode: str) -> np.ndarray:
     """
     if mode == "off":
         return arr
-    if mode not in ("auto", "blend", "feather", "cut", "periodic", "mirror"):
+    if mode not in ("auto", "random", "blend", "feather", "cut", "periodic", "mirror"):
         raise ValueError(f"неизвестный режим бесшовности: {mode}")
     return np.clip(make_seamless_tile(arr, mode), 0, 255)
 
@@ -914,6 +914,7 @@ def build_autotile_set(
     yy, xx = np.mgrid[0:n, 0:n]
     tx = xx / max(1, n - 1)
     ty = yy / max(1, n - 1)
+    tiles = []
     if style == "edge":
         ramps = {
             0: 1 - ty,          # top
@@ -921,19 +922,26 @@ def build_autotile_set(
             2: ty,              # bottom
             3: 1 - tx,          # left
         }
-    else:
-        ramps = {
-            0: 1 - np.maximum(tx, ty),            # TL
-            1: 1 - np.maximum(1 - tx, ty),        # TR
-            2: 1 - np.maximum(tx, 1 - ty),        # BL
-            3: 1 - np.maximum(1 - tx, 1 - ty),    # BR
-        }
-    tiles = []
+        for bits in range(16):
+            weight = np.zeros((n, n))
+            for bit in range(4):
+                if bits >> bit & 1:
+                    weight = np.maximum(weight, ramps[bit])
+            mixed = grid_b * weight[..., None] + grid_a * (1 - weight[..., None])
+            tiles.append(np.clip(mixed, 0, 255).astype(np.uint8))
+        return tiles
+
+    # Угловая схема: билинейная интерполяция значений четырёх углов.
+    # Так все 16 комбинаций корректны: 0000 — чистый A, 1111 — чистый B,
+    # один угол даёт треугольный переход, два соседних — половину тайла.
+    corners = np.array([[bits >> 0 & 1, bits >> 1 & 1, bits >> 2 & 1, bits >> 3 & 1]
+                        for bits in range(16)], dtype=np.float64)
     for bits in range(16):
-        weight = np.zeros((n, n))
-        for bit in range(4):
-            if bits >> bit & 1:
-                weight = np.maximum(weight, ramps[bit])
+        c00, c10, c01, c11 = corners[bits]
+        weight = ((1 - tx) * (1 - ty) * c00 + tx * (1 - ty) * c10
+                  + (1 - tx) * ty * c01 + tx * ty * c11)
+        # сглаживание убирает «ступеньку» на границе перехода
+        weight = weight * weight * (3.0 - 2.0 * weight)
         mixed = grid_b * weight[..., None] + grid_a * (1 - weight[..., None])
         tiles.append(np.clip(mixed, 0, 255).astype(np.uint8))
     return tiles

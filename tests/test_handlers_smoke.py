@@ -642,3 +642,20 @@ def test_quick_command_sets_one_shot_mode():
     _run(handlers.cmd_sprite(message))
     assert handlers._quick_mode[uid] == "sprite"
     handlers._quick_mode.clear()
+
+
+def test_autotile_command_enables_pack_mode():
+    uid = 992
+    handlers.pack_sessions.clear()
+    handlers.pack_settings.drop(uid)
+
+    class FakeMessage(SimpleNamespace):
+        async def answer(self, text, **kwargs):
+            self.text = text
+
+    message = FakeMessage(from_user=SimpleNamespace(id=uid), chat=SimpleNamespace(id=1))
+    _run(handlers.cmd_autotile(message))
+    assert uid in handlers.pack_sessions
+    assert handlers.pack_settings.get(uid).autotile is True
+    handlers.pack_sessions.clear()
+    handlers.pack_settings.drop(uid)

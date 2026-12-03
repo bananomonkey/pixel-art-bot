@@ -17,17 +17,21 @@
 """
 
 import math
+import zlib
 
 import numpy as np
 
-SEAM_MODES: tuple[str, ...] = ("auto", "blend", "feather", "cut", "periodic", "mirror", "off")
+SEAM_MODES: tuple[str, ...] = (
+    "auto", "random", "blend", "feather", "cut", "periodic", "mirror", "off"
+)
 SEAM_LABELS: dict[str, str] = {
     "auto": "Авто (максимум)",
+    "random": "Рандом (анти-симметрия)",
     "blend": "Блендинг",
     "feather": "Кросс-фейд",
     "cut": "Мин-шов",
     "periodic": "Периодизация",
-    "mirror": "Зеркало",
+    "mirror": "Зеркало (симметрия)",
     "off": "Выкл",
 }
 
@@ -65,11 +69,22 @@ def offset_blend(arr: np.ndarray) -> np.ndarray:
     return np.clip(a * mask + rolled * (1.0 - mask), 0, 255)
 
 
-def feather_blend(arr: np.ndarray, band: float = 0.2) -> np.ndarray:
-    """Кросс-фейд только в краевой полосе: центр остаётся нетронутым."""
+def feather_blend(
+    arr: np.ndarray, band: float = 0.2, phase: tuple[float, float] = (0.5, 0.5)
+) -> np.ndarray:
+    """Кросс-фейд только в краевой полосе: центр остаётся нетронутым.
+
+    phase — доля сдвига по осям. Половина даёт заметный повтор «через центр»;
+    для auto берётся золотое сечение, чтобы рисунок не выглядел симметричным.
+    Края сходятся при любом сдвиге: соседние тайлы берут соседние пиксели.
+    """
     a = np.asarray(arr, dtype=np.float64)
     h, w = a.shape[:2]
-    rolled = np.roll(a, (h // 2, w // 2), axis=(0, 1))
+    rolled = np.roll(
+        a,
+        (max(1, int(h * phase[0])), max(1, int(w * phase[1]))),
+        axis=(0, 1),
+    )
     yy, xx = np.mgrid[0:h, 0:w]
     bx = max(1.0, w * band)
     by = max(1.0, h * band)
@@ -77,6 +92,23 @@ def feather_blend(arr: np.ndarray, band: float = 0.2) -> np.ndarray:
     wy = np.clip(np.minimum(yy, h - 1 - yy) / by, 0.0, 1.0)
     mask = np.minimum(wx, wy) ** 1.5
     return np.clip(a * mask[..., None] + rolled * (1.0 - mask[..., None]), 0, 255)
+
+
+def _random_phase(arr: np.ndarray) -> tuple[float, float]:
+    """Детерминированная случайная фаза сдвига для конкретного тайла.
+
+    Не «перемешивает пиксели» (это убило бы текстуру), а меняет место, где
+    сходятся края: повтор и симметрия не бросаются в глаза.
+    """
+    seed = zlib.crc32(np.ascontiguousarray(arr, dtype=np.uint8).tobytes()) or 1
+    rng = np.random.default_rng(seed)
+    return (0.28 + 0.44 * float(rng.random()), 0.28 + 0.44 * float(rng.random()))
+
+
+def random_phase_blend(arr: np.ndarray) -> np.ndarray:
+    """Периодизация + кросс-фейд со случайной (но стабильной) фазой."""
+    phase = _random_phase(arr)
+    return feather_blend(periodic_component(flatten_luminance(arr)), phase=phase)
 
 
 def mirror_tile(arr: np.ndarray) -> np.ndarray:
@@ -240,10 +272,14 @@ def make_seamless_tile(arr: np.ndarray, mode: str = "auto") -> np.ndarray:
         result = periodic_component(flatten_luminance(a))
     elif mode == "cut":
         result = cut_seam(a)
+    elif mode == "random":
+        result = random_phase_blend(a)
     elif mode == "auto":
         # периодизация снимает низкочастотный перекос, узкий кросс-фейд
         # гарантирует совпадение краёв без «призрака» по всему тайлу.
-        result = feather_blend(periodic_component(flatten_luminance(a)))
+        result = feather_blend(
+            periodic_component(flatten_luminance(a)), phase=(0.37, 0.41)
+        )
     else:
         raise ValueError(f"неизвестный режим бесшовности: {mode}")
     return np.clip(result, 0, 255).astype(np.uint8)

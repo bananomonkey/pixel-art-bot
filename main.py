@@ -23,6 +23,7 @@ async def _on_startup(bot: Bot) -> None:
         BotCommand(command="quick", description="Следующее фото → готовый ассет-пак"),
         BotCommand(command="sprite", description="Следующее фото → спрайт PNG 1×–8×"),
         BotCommand(command="sheet", description="GIF/MP4 → спрайт-лист + JSON"),
+        BotCommand(command="autotile", description="2 фото → 16 переходов A/B"),
         BotCommand(command="pack", description="Пак из нескольких фото"),
         BotCommand(command="packdone", description="Собрать пак (zip)"),
         BotCommand(command="packset", description="Настройки ассетов: шов, размер, палитра"),

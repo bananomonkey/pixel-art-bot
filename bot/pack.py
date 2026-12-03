@@ -24,7 +24,6 @@ from .pixelart import (
     DITHER_LABELS,
     PALETTE_METHODS,
     build_autotile_set,
-    contact_sheet,
     decode_source,
     make_seamless,
     mosaic_sheet,
@@ -155,6 +154,50 @@ def _tiled_tileset(entries: list[dict], grid: int) -> str:
     )
 
 
+AUTOTILE_CORNERS = ("TL", "TR", "BL", "BR")
+AUTOTILE_EDGES = ("top", "right", "bottom", "left")
+
+
+def autotile_metadata(bits: int, style: str = "corner") -> dict:
+    """Описание одного из 16 переходов: биты и человекочитаемые стороны."""
+    names = AUTOTILE_CORNERS if style == "corner" else AUTOTILE_EDGES
+    flags = {name: bool(bits >> index & 1) for index, name in enumerate(names)}
+    bit_string = "".join("1" if flags[name] else "0" for name in names)
+    return {"bits": bit_string, "flags": flags, "order": list(names)}
+
+
+def _autotile_preview(tiles: list[np.ndarray], grid: int, style: str = "corner") -> Image.Image:
+    """Карта 4×4 с подписями битов — сразу видно, где угловые переходы."""
+    scale = max(1, 512 // (grid * 4))
+    cell = grid * scale
+    gap = 6
+    sheet = Image.new("RGB", (4 * cell + 5 * gap, 4 * cell + 5 * gap), (245, 245, 245))
+    from PIL import ImageDraw, ImageFont
+
+    font = ImageFont.load_default(size=max(9, cell // 7))
+    for index, tile in enumerate(tiles[:16]):
+        row, col = divmod(index, 4)
+        rgb = tile[..., :3]
+        if tile.shape[-1] == 4:
+            rgb = np.where(tile[..., 3:4] >= 128, rgb, 255)
+        up = np.repeat(np.repeat(rgb, scale, axis=0), scale, axis=1)
+        piece = Image.fromarray(up.astype(np.uint8), "RGB")
+        x, y = gap + col * (cell + gap), gap + row * (cell + gap)
+        sheet.paste(piece, (x, y))
+        draw = ImageDraw.Draw(sheet)
+        meta = autotile_metadata(index, style)
+        active = [name for name, on in meta["flags"].items() if on]
+        short = {"top": "T", "right": "R", "bottom": "B", "left": "L"}
+        label = "+".join(short.get(name, name) for name in active) or "none"
+        if len(active) == 4:
+            label = "all"
+        box = draw.textbbox((0, 0), label, font=font)
+        width, height = box[2] - box[0], box[3] - box[1]
+        draw.rectangle((x, y, x + width + 4, y + height + 4), fill=(20, 20, 20))
+        draw.text((x + 2, y + 2), label, fill=(255, 255, 255), font=font)
+    return sheet
+
+
 def build_asset_pack(
     sources: list[tuple[str | None, bytes]],
     settings: PackSettings,
@@ -213,7 +256,11 @@ def build_asset_pack(
         raw = build_autotile_set(
             raw_tiles[0][..., :3], raw_tiles[1][..., :3], style=settings.autotile_style
         )
-        stems = [f"blob_{bits:04b}" for bits in range(16)]
+        # имя файла = биты в том же порядке, что и autotile.json (TL TR BL BR)
+        stems = [
+            "blob_" + "".join("1" if bits >> bit & 1 else "0" for bit in range(4))
+            for bits in range(16)
+        ]
         tiles = [render_pack_tile(tile, palette, settings.dither) for tile in raw]
         tile_scores = [seam_score(tile) for tile in tiles]
     else:
@@ -257,6 +304,11 @@ def build_asset_pack(
                     "color_4x4": f"{stem}_4x4.png",
                     "seam_score_before": round(scores[index] if not autotile else scores[0], 5),
                     "seam_score_after": round(tile_scores[index], 5),
+                    **(
+                        {"autotile": autotile_metadata(index, settings.autotile_style)}
+                        if autotile
+                        else {}
+                    ),
                 }
             )
 
@@ -264,6 +316,31 @@ def build_asset_pack(
         archive.writestr("palette.hex", _hex(palette))
         archive.writestr("palette.json", _palette_json(palette))
         archive.writestr("tileset.tiled.json", _tiled_tileset(entries, settings.grid))
+        if autotile:
+            autotile_map = _autotile_preview(tiles, settings.grid, settings.autotile_style)
+            map_buffer = io.BytesIO()
+            autotile_map.save(map_buffer, "PNG", optimize=True)
+            archive.writestr("autotile_map.png", map_buffer.getvalue())
+            archive.writestr(
+                "autotile.json",
+                json.dumps(
+                    {
+                        "style": settings.autotile_style,
+                        "order": list(AUTOTILE_CORNERS if settings.autotile_style == "corner" else AUTOTILE_EDGES),
+                        "rule": "bits: 1 = край/угол относится ко второму материалу",
+                        "tiles": [
+                            {
+                                "index": index,
+                                **autotile_metadata(index, settings.autotile_style),
+                                "file": f"{stems[index]}_{settings.grid}x{settings.grid}.png",
+                            }
+                            for index in range(16)
+                        ],
+                    },
+                    ensure_ascii=False,
+                    indent=1,
+                ),
+            )
         manifest = {
             "format": "asset-forge/pack",
             "version": 1,
@@ -290,10 +367,7 @@ def build_asset_pack(
 
     # превью: каждый тайл мозаикой 3×3 (стыки видно сразу); авто-тайлы отдельно
     preview = (
-        contact_sheet(
-            [np.where(t[..., 3:4] >= 128, t[..., :3], 255).astype(np.uint8) if t.shape[-1] == 4 else t for t in tiles],
-            scale=max(1, 512 // settings.grid),
-        )
+        _autotile_preview(tiles, settings.grid, settings.autotile_style)
         if autotile
         else mosaic_sheet(tiles)
     )

@@ -209,14 +209,15 @@ async def cmd_help(message: Message) -> None:
         "📦 Пак — несколько фото → общий тайлсет.\n\n"
         "Под результатом:\n"
         "📦 Собрать ассет — архив из текущей картинки.\n"
-        "🧵 Швы — 7 технологий бесшовности: авто, блендинг, кросс-фейд, "
-        "мин-шов, периодизация, зеркало, выкл.\n"
+        "🧵 Швы — 8 технологий: авто, рандом, блендинг, кросс-фейд, "
+        "мин-шов, периодизация, зеркало, выкл. Зеркало намеренно симметрично; "
+        "рандом меняет фазу сдвига и убирает заметный повтор.\n"
         "🎨 Палитры — Авто, Game Boy, NES, PICO-8, C64, Ч/Б, 1-bit, ZX, "
         "Sweetie, CGA, Свои; метод: K-means, медианное сечение, октодерево.\n"
         "🎛 Дизеринг — FS, Аткинсон, Байер 8×8/4×4, шум IGN.\n"
         "🖼 Кадр — вырезать фон, объект крупно, отступ, проверка стыков 3×3.\n\n"
         "Команды: /quick, /sprite, /sheet, /pack, /packdone, /packset, "
-        "/tile, /palette, /mystyle, /demo, /grid N, /cancel.\n"
+        "/autotile, /tile, /palette, /mystyle, /demo, /grid N, /cancel.\n"
         "Справка по архиву — в README.txt внутри ZIP."
     )
 
@@ -306,6 +307,24 @@ async def cmd_tile(message: Message) -> None:
 async def cmd_sprite(message: Message) -> None:
     """Следующее фото -> вырезанный спрайт с экспортом 1×–8×."""
     await _start_quick(message, "sprite")
+
+
+@router.message(Command("autotile"))
+async def cmd_autotile(message: Message) -> None:
+    """Ровно 2 фото -> 16 переходов A/B (4×4 карта + JSON)."""
+    uid = _user_ok(message)
+    if uid is None:
+        return
+    chats.touch(message.chat.id)
+    settings = pack_settings.get(uid) or PackSettings()
+    settings.autotile = True
+    pack_settings.put(uid, settings)
+    pack_sessions[uid] = []
+    await message.answer(
+        "🧩 Авто-тайлы включены. Пришли ровно 2 фото-текстуры (A и B) — "
+        "получишь 16 переходов, карту 4×4 и autotile.json.\n"
+        "/packdone — собрать, /packset — стиль (углы/стороны)."
+    )
 
 
 async def _start_quick(message: Message, kind: str) -> None:
@@ -1458,7 +1477,7 @@ async def cmd_packdone(message: Message, bot: Bot) -> None:
         chat_id=message.chat.id,
         document=BufferedInputFile(zip_bytes, filename=f"asset_pack_{settings.grid}x{settings.grid}.zip"),
         caption=(
-            f"📦 {'16 авто-тайлов' if settings.autotile and len(sources) == 2 else f'{len(sources)} тайлов'} · "
+            f"📦 {'16 авто-тайлов (карта 4×4)' if settings.autotile and len(sources) == 2 else f'{len(sources)} тайлов'} · "
             f"{settings.grid}×{settings.grid} · бесшовность: {settings.seam_label()} · "
             f"{settings.palette_label()} · дизеринг: {settings.dither_label()} · "
             f"нормал-мапы, 4×4, .gpl/.hex в архиве"
@@ -1499,7 +1518,8 @@ def _pack_text(settings: PackSettings) -> str:
         f"Бесшовность: {settings.seam_label()}\n"
         f"Палитра: {settings.palette_label()} ({PALETTE_METHOD_LABELS.get(settings.palette_method, settings.palette_method)})\n"
         f"Дизеринг: {settings.dither_label()}\n"
-        f"Авто-тайлы: {settings.autotile_style if settings.autotile else 'выкл'}\n\n"
+        f"Авто-тайлы: {('16 переходов, ' + settings.autotile_style) if settings.autotile else 'выкл'}\n"
+        "Авто-тайлы требуют ровно 2 фото; в архиве карта 4×4 и autotile.json.\n\n"
         "Тайлы — квадратные PNG 1:1 натурального размера (без апскейла, "
         "движки масштабируют сами), бесшовные.\n"
         "/pack — начать, /packdone — собрать, /packcancel — отмена."
@@ -1791,7 +1811,7 @@ def _keyboard(settings: Settings, view: str = "main") -> InlineKeyboardMarkup:
             ]
         )
     if view == "seam":
-        short = ("auto", "blend", "feather", "cut", "periodic", "mirror", "off")
+        short = ("auto", "random", "blend", "feather", "cut", "periodic", "mirror", "off")
         rows = []
         for index in range(0, len(short), 2):
             row = []

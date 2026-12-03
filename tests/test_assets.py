@@ -166,3 +166,35 @@ def test_palette_methods_all_work():
         palette = _palette_from_pixels(pixels, 12, method)
         assert 1 <= len(palette) <= 12
         assert all(len(rgb) == 3 for rgb in palette)
+
+
+def test_autotile_bit_combinations_are_valid():
+    from bot.pixelart import build_autotile_set
+
+    a = np.zeros((32, 32, 3), dtype=np.uint8)
+    b = np.full((32, 32, 3), 255, dtype=np.uint8)
+    tiles = build_autotile_set(a, b)
+    assert len(tiles) == 16
+    assert tiles[0].max() == 0  # 0000 — чистый A
+    assert tiles[15].min() == 255  # 1111 — чистый B
+    # одиночный угол: B в углу, A в противоположном
+    assert tiles[1][0, 0].mean() == 255 and tiles[1][-1, -1].mean() == 0
+    assert tiles[2][0, -1].mean() == 255 and tiles[2][-1, 0].mean() == 0
+    assert tiles[4][-1, 0].mean() == 255 and tiles[4][0, -1].mean() == 0
+    assert tiles[8][-1, -1].mean() == 255 and tiles[8][0, 0].mean() == 0
+
+
+def test_autotile_archive_has_corner_map_and_json():
+    zip_bytes, preview = build_asset_pack(
+        [(None, _photo(seed=1)), (None, _photo(seed=2))],
+        PackSettings(grid=32, seam="off", autotile=True, autotile_style="corner"),
+    )
+    archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    names = archive.namelist()
+    assert "autotile_map.png" in names and "autotile.json" in names
+    meta = json.loads(archive.read("autotile.json"))
+    assert meta["style"] == "corner" and meta["order"] == ["TL", "TR", "BL", "BR"]
+    assert len(meta["tiles"]) == 16
+    assert meta["tiles"][1]["flags"] == {"TL": True, "TR": False, "BL": False, "BR": False}
+    assert meta["tiles"][1]["bits"] == "1000"
+    assert Image.open(io.BytesIO(preview)).size[0] > 0

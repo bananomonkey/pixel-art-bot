@@ -95,3 +95,12 @@ def test_offset_blend_edges_are_wrapped():
     rolled = np.roll(arr, (16, 16), axis=(0, 1))
     assert np.array_equal(out[0], rolled[0])
     assert np.array_equal(out[:, -1], rolled[:, -1])
+
+
+def test_random_mode_is_deterministic_and_seamless():
+    arr = _seamy(48)
+    first = make_seamless_tile(arr, "random")
+    second = make_seamless_tile(arr, "random")
+    assert np.array_equal(first, second)
+    assert seam_score(first) <= seam_score(arr)
+    assert not np.array_equal(first, make_seamless_tile(arr, "auto"))
