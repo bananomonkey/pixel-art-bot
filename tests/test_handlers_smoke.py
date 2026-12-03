@@ -527,6 +527,9 @@ def test_pack_settings_panel(env):
     cq.data = "pk:autotile"
     _run(handlers.cb_pack_set(cq))
     assert handlers.pack_settings.get(31).autotile is True
+    cq.data = "pk:variants"
+    _run(handlers.cb_pack_set(cq))
+    assert handlers.pack_settings.get(31).variants == 2
 
 
 def test_photo_flow_end_to_end(env):

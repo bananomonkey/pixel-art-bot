@@ -333,6 +333,7 @@ def build_quick_asset(
     palette: str = "auto",
     palette_method: str = "kmeans",
     dither: str = "off",
+    variants: int = 1,
 ) -> tuple[bytes, bytes]:
     """Один тап: одно фото -> готовый ассет-пак с картами и палитрой."""
     if seam not in SEAM_MODES:
@@ -343,5 +344,6 @@ def build_quick_asset(
         palette=palette,
         palette_method=palette_method,
         dither=dither,
+        variants=variants,
     )
     return build_asset_pack([(None, source)], settings)

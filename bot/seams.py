@@ -22,11 +22,12 @@ import zlib
 import numpy as np
 
 SEAM_MODES: tuple[str, ...] = (
-    "auto", "random", "blend", "feather", "cut", "periodic", "mirror", "off"
+    "auto", "random", "quilt", "blend", "feather", "cut", "periodic", "mirror", "off"
 )
 SEAM_LABELS: dict[str, str] = {
     "auto": "Авто (максимум)",
     "random": "Рандом (анти-симметрия)",
+    "quilt": "Пэчворк (quilting)",
     "blend": "Блендинг",
     "feather": "Кросс-фейд",
     "cut": "Мин-шов",
@@ -109,6 +110,70 @@ def random_phase_blend(arr: np.ndarray) -> np.ndarray:
     """Периодизация + кросс-фейд со случайной (но стабильной) фазой."""
     phase = _random_phase(arr)
     return feather_blend(periodic_component(flatten_luminance(arr)), phase=phase)
+
+
+def quilt_tile(
+    arr: np.ndarray,
+    patch_frac: float = 0.3,
+    overlap_frac: float = 0.5,
+    candidates: int = 24,
+) -> np.ndarray:
+    """Patch-based синтез (quilting): тайл собирается из кусков источника.
+
+    Куски берутся из 3×3-размножения, поэтому наложение идёт с запасом по
+    краям. Каждый следующий кусок выбирается из случайных кандидатов по
+    минимальной ошибке в перекрытии — так рисунок не повторяется, но остаётся
+    связным. Финальная периодизация гарантирует бесшовность.
+    """
+    a = np.asarray(arr, dtype=np.float64)
+    h, w = a.shape[:2]
+    if h < 12 or w < 12:
+        return feather_blend(periodic_component(flatten_luminance(a)))
+    patch = max(8, int(min(h, w) * patch_frac))
+    patch = min(patch, min(h, w))
+    overlap = max(4, int(patch * overlap_frac))
+    overlap = min(overlap, patch - 1)
+    step = max(1, patch - overlap)
+    src = np.tile(a, (3, 3, 1))
+    out = np.zeros_like(a)
+    filled = np.zeros((h, w), dtype=bool)
+    rng = np.random.default_rng(zlib.crc32(np.ascontiguousarray(a, dtype=np.uint8).tobytes()) or 1)
+    ys = sorted(set(range(0, max(1, h - patch) + 1, step)) | {max(0, h - patch)})
+    xs = sorted(set(range(0, max(1, w - patch) + 1, step)) | {max(0, w - patch)})
+    for y in ys:
+        for x in xs:
+            y2, x2 = min(h, y + patch), min(w, x + patch)
+            th, tw = y2 - y, x2 - x
+            target = out[y:y2, x:x2]
+            mask = filled[y:y2, x:x2]
+            best = None
+            best_err = np.inf
+            for _ in range(candidates):
+                cy = int(rng.integers(0, 3 * h - th + 1))
+                cx = int(rng.integers(0, 3 * w - tw + 1))
+                cand = src[cy:cy + th, cx:cx + tw]
+                if mask.any():
+                    err = float(((cand[mask] - target[mask]) ** 2).mean())
+                else:
+                    err = 0.0
+                if err < best_err:
+                    best_err, best = err, cand
+            if best is None:
+                continue
+            yy, xx = np.mgrid[0:th, 0:tw]
+            dist = np.minimum.reduce([yy, th - 1 - yy, xx, tw - 1 - xx])
+            alpha = np.clip(dist / max(overlap, 1), 0.0, 1.0)
+            alpha[~mask] = 1.0
+            target[:] = target * (1 - alpha[..., None]) + best * alpha[..., None]
+            filled[y:y2, x:x2] = True
+    # страховка: если какой-то пиксель не накрыт — заполнить циклическим сдвигом
+    if not filled.all():
+        shifted = np.roll(out, (h // 2, w // 2), axis=(0, 1))
+        out = np.where(filled[..., None], out, shifted)
+    return feather_blend(
+        periodic_component(flatten_luminance(out)),
+        phase=_random_phase(a),
+    )
 
 
 def mirror_tile(arr: np.ndarray) -> np.ndarray:
@@ -274,6 +339,8 @@ def make_seamless_tile(arr: np.ndarray, mode: str = "auto") -> np.ndarray:
         result = cut_seam(a)
     elif mode == "random":
         result = random_phase_blend(a)
+    elif mode == "quilt":
+        result = quilt_tile(a)
     elif mode == "auto":
         # периодизация снимает низкочастотный перекос, узкий кросс-фейд
         # гарантирует совпадение краёв без «призрака» по всему тайлу.

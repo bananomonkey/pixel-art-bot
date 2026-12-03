@@ -711,7 +711,7 @@ def make_seamless(arr: np.ndarray, mode: str) -> np.ndarray:
     """
     if mode == "off":
         return arr
-    if mode not in ("auto", "random", "blend", "feather", "cut", "periodic", "mirror"):
+    if mode not in ("auto", "random", "quilt", "blend", "feather", "cut", "periodic", "mirror"):
         raise ValueError(f"неизвестный режим бесшовности: {mode}")
     return np.clip(make_seamless_tile(arr, mode), 0, 255)
 

@@ -104,3 +104,11 @@ def test_random_mode_is_deterministic_and_seamless():
     assert np.array_equal(first, second)
     assert seam_score(first) <= seam_score(arr)
     assert not np.array_equal(first, make_seamless_tile(arr, "auto"))
+
+
+def test_quilt_is_deterministic_and_reduces_seam():
+    arr = _seamy(64)
+    first = make_seamless_tile(arr, "quilt")
+    second = make_seamless_tile(arr, "quilt")
+    assert np.array_equal(first, second)
+    assert seam_score(first) <= seam_score(arr)

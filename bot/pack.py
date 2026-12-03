@@ -13,6 +13,7 @@ import json
 import re
 import time
 import zipfile
+import zlib
 from dataclasses import dataclass
 
 import numpy as np
@@ -36,6 +37,7 @@ from .seams import SEAM_LABELS, SEAM_MODES, seam_score
 
 MAX_PACK_PHOTOS = ASSET_MAX_PHOTOS
 PACK_GRIDS: tuple[int, ...] = (16, 32, 64, 128)
+PACK_VARIANTS: tuple[int, ...] = (1, 2, 3, 4)
 PACK_COLORS = 32
 
 # user_id -> [(имя, байты)]; touched_at нужен для TTL-очистки
@@ -54,6 +56,7 @@ class PackSettings:
     dither: str = "off"
     autotile: bool = False
     autotile_style: str = "corner"  # corner | edge
+    variants: int = 1  # 1..4 — сколько случайных кропов каждого исходника
 
     def palette_label(self) -> str:
         if self.palette == "auto":
@@ -163,7 +166,7 @@ def autotile_metadata(bits: int, style: str = "corner") -> dict:
     names = AUTOTILE_CORNERS if style == "corner" else AUTOTILE_EDGES
     flags = {name: bool(bits >> index & 1) for index, name in enumerate(names)}
     bit_string = "".join("1" if flags[name] else "0" for name in names)
-    return {"bits": bit_string, "flags": flags, "order": list(names)}
+    return {"index": bits, "bits": bit_string, "flags": flags, "order": list(names)}
 
 
 def _autotile_preview(tiles: list[np.ndarray], grid: int, style: str = "corner") -> Image.Image:
@@ -198,6 +201,25 @@ def _autotile_preview(tiles: list[np.ndarray], grid: int, style: str = "corner")
     return sheet
 
 
+def _variant_crop(img: Image.Image, seed: int, variant: int, total: int) -> Image.Image:
+    """Квадратный кроп: центр для одного варианта, случайное окно для 2–4."""
+    if total <= 1:
+        return square_crop(img)
+    side = min(img.size)
+    rng = np.random.default_rng(seed + variant * 1_000_003)
+    max_left = max(0, img.width - side)
+    max_top = max(0, img.height - side)
+    left = int(rng.integers(0, max_left + 1)) if max_left else 0
+    top = int(rng.integers(0, max_top + 1)) if max_top else 0
+    cropped = img.crop((left, top, left + side, top + side))
+    # даже у квадратного исходника не остаётся «нулевого» варианта:
+    # циклический сдвиг меняет композицию, не меняя текстуру
+    arr = np.asarray(cropped)
+    dy = int(rng.integers(1, side)) if side > 1 else 0
+    dx = int(rng.integers(1, side)) if side > 1 else 0
+    return Image.fromarray(np.roll(arr, (dy, dx), axis=(0, 1)))
+
+
 def build_asset_pack(
     sources: list[tuple[str | None, bytes]],
     settings: PackSettings,
@@ -205,9 +227,10 @@ def build_asset_pack(
 ) -> tuple[bytes, bytes]:
     """Собрать пак: (zip_bytes, preview_png_bytes).
 
-    На тайл: decode (альфа сохраняется) -> квадратный кроп 1:1 -> resize до
-    сетки -> бесшовность (до квантизации/дизеринга) -> общая палитра ->
-    тайловый дизеринг -> PNG нативного размера + normal/height/roughness/ao.
+    На тайл: decode (альфа сохраняется) -> кроп 1:1 (центр или случайное окно)
+    -> resize до сетки -> бесшовность -> общая палитра -> дизеринг -> PNG
+    нативного размера + normal/height/roughness/ao. При variants > 1 каждый
+    исходник даёт несколько вариантов, чтобы карта не повторялась.
     """
     if settings.palette == "custom" and not custom_palette:
         raise ValueError("своя палитра не задана")
@@ -215,24 +238,39 @@ def build_asset_pack(
         raise ValueError(f"неизвестный режим бесшовности: {settings.seam}")
     if settings.palette_method not in PALETTE_METHODS:
         settings = PackSettings(**{**settings.__dict__, "palette_method": "kmeans"})
+    variants = max(1, min(4, int(settings.variants or 1)))
 
-    raw_tiles: list[np.ndarray] = []
-    scores: list[float] = []
-    for _name, data in sources:
-        img = square_crop(decode_source(data, keep_alpha=True)).resize(
-            (settings.grid, settings.grid), Image.Resampling.BOX
-        )
-        arr = np.asarray(img, dtype=np.float64)
-        has_alpha = arr.shape[-1] == 4
-        rgb = make_seamless(arr[..., :3], settings.seam)
-        if has_alpha:
-            arr = np.dstack([np.clip(rgb, 0, 255), arr[..., 3]])
-        else:
-            arr = np.clip(rgb, 0, 255)
-        raw_tiles.append(arr.astype(np.uint8))
-        scores.append(seam_score(arr))
+    decoded: list[tuple[str | None, Image.Image, int]] = []
+    for name, data in sources:
+        img = decode_source(data, keep_alpha=True)
+        seed = zlib.crc32(np.asarray(img).tobytes())
+        decoded.append((name, img, seed))
 
-    # общая палитра по видимым пикселям: прозрачные не должны «белить» цвета
+    raw_items: list[dict] = []
+    for source_index, (name, img, seed) in enumerate(decoded):
+        for variant in range(1, variants + 1):
+            cropped = _variant_crop(img, seed, variant, variants).resize(
+                (settings.grid, settings.grid), Image.Resampling.BOX
+            )
+            arr = np.asarray(cropped, dtype=np.float64)
+            has_alpha = arr.shape[-1] == 4
+            before = seam_score(arr)
+            rgb = make_seamless(arr[..., :3], settings.seam)
+            if has_alpha:
+                arr = np.dstack([np.clip(rgb, 0, 255), arr[..., 3]])
+            else:
+                arr = np.clip(rgb, 0, 255)
+            raw_items.append(
+                {
+                    "name": name,
+                    "source_index": source_index + 1,
+                    "variant": variant,
+                    "arr": arr.astype(np.uint8),
+                    "seam_before": before,
+                }
+            )
+
+    raw_tiles = [item["arr"] for item in raw_items]
     visible = []
     for tile in raw_tiles:
         rgb = tile[..., :3]
@@ -251,38 +289,67 @@ def build_asset_pack(
     else:
         palette = FIXED_PALETTES[settings.palette]
 
-    autotile = settings.autotile and len(raw_tiles) == 2
+    autotile = settings.autotile and len(decoded) == 2
+    records: list[dict] = []
     if autotile:
-        raw = build_autotile_set(
-            raw_tiles[0][..., :3], raw_tiles[1][..., :3], style=settings.autotile_style
-        )
-        # имя файла = биты в том же порядке, что и autotile.json (TL TR BL BR)
-        stems = [
-            "blob_" + "".join("1" if bits >> bit & 1 else "0" for bit in range(4))
-            for bits in range(16)
-        ]
-        tiles = [render_pack_tile(tile, palette, settings.dither) for tile in raw]
-        tile_scores = [seam_score(tile) for tile in tiles]
+        for variant in range(1, variants + 1):
+            pair = [item for item in raw_items if item["variant"] == variant]
+            if len(pair) < 2:
+                continue
+            raw = build_autotile_set(
+                pair[0]["arr"][..., :3],
+                pair[1]["arr"][..., :3],
+                style=settings.autotile_style,
+            )
+            before = (pair[0]["seam_before"] + pair[1]["seam_before"]) / 2
+            for bits, tile in enumerate(raw):
+                stem = "blob_" + "".join(
+                    "1" if bits >> bit & 1 else "0" for bit in range(4)
+                )
+                if variants > 1:
+                    stem += f"_v{variant}"
+                records.append(
+                    {
+                        "stem": stem,
+                        "name": stem,
+                        "tile": tile,
+                        "variant": variant,
+                        "seam_before": before,
+                        "autotile": autotile_metadata(bits, settings.autotile_style),
+                    }
+                )
     else:
-        stems = []
-        tiles = []
-        tile_scores = []
-        for index, tile in enumerate(raw_tiles):
-            stems.append(_safe_stem(sources[index][0], index + 1))
-            rendered = render_pack_tile(tile, palette, settings.dither)
-            tiles.append(rendered)
-            tile_scores.append(seam_score(rendered))
+        for item in raw_items:
+            stem = _safe_stem(item["name"], item["source_index"])
+            if variants > 1:
+                stem += f"_v{item['variant']}"
+            records.append(
+                {
+                    "stem": stem,
+                    "name": stem,
+                    "tile": item["arr"],
+                    "variant": item["variant"],
+                    "seam_before": item["seam_before"],
+                    "autotile": None,
+                }
+            )
+
+    for record in records:
+        record["rendered"] = render_pack_tile(record["tile"], palette, settings.dither)
+        record["seam_after"] = seam_score(record["rendered"])
+    tiles = [record["rendered"] for record in records]
 
     counts: dict[str, int] = {}
     entries: list[dict] = []
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for index, tile in enumerate(tiles):
-            base = stems[index]
+        for record in records:
+            base = record["stem"]
             number = counts.get(base, 0) + 1
             counts[base] = number
             stem = base if number == 1 else f"{base}_{number}"
             base_name = f"{stem}_{settings.grid}x{settings.grid}.png"
+            tile = record["rendered"]
             archive.writestr(base_name, _png_bytes(tile))
             rgb_tile = tile[..., :3]
             maps = pbr_maps(rgb_tile)
@@ -291,7 +358,6 @@ def build_asset_pack(
                 file_name = f"{stem}_{map_name}.png"
                 archive.writestr(file_name, _png_bytes(map_arr))
                 map_names[map_name] = file_name
-            # сверхсжатая версия 4×4 — миникарты и дальние LOD
             cmap = Image.fromarray(rgb_tile, "RGB").resize((4, 4), Image.Resampling.BOX)
             cmap_buf = io.BytesIO()
             cmap.save(cmap_buf, "PNG", optimize=True)
@@ -300,15 +366,12 @@ def build_asset_pack(
                 {
                     "name": stem,
                     "base": base_name,
+                    "variant": record["variant"],
                     "maps": map_names,
                     "color_4x4": f"{stem}_4x4.png",
-                    "seam_score_before": round(scores[index] if not autotile else scores[0], 5),
-                    "seam_score_after": round(tile_scores[index], 5),
-                    **(
-                        {"autotile": autotile_metadata(index, settings.autotile_style)}
-                        if autotile
-                        else {}
-                    ),
+                    "seam_score_before": round(record["seam_before"], 5),
+                    "seam_score_after": round(record["seam_after"], 5),
+                    **({"autotile": record["autotile"]} if record["autotile"] else {}),
                 }
             )
 
@@ -317,7 +380,12 @@ def build_asset_pack(
         archive.writestr("palette.json", _palette_json(palette))
         archive.writestr("tileset.tiled.json", _tiled_tileset(entries, settings.grid))
         if autotile:
-            autotile_map = _autotile_preview(tiles, settings.grid, settings.autotile_style)
+            first_variant = [
+                record["rendered"] for record in records if record["variant"] == 1
+            ]
+            autotile_map = _autotile_preview(
+                first_variant, settings.grid, settings.autotile_style
+            )
             map_buffer = io.BytesIO()
             autotile_map.save(map_buffer, "PNG", optimize=True)
             archive.writestr("autotile_map.png", map_buffer.getvalue())
@@ -326,15 +394,22 @@ def build_asset_pack(
                 json.dumps(
                     {
                         "style": settings.autotile_style,
-                        "order": list(AUTOTILE_CORNERS if settings.autotile_style == "corner" else AUTOTILE_EDGES),
+                        "order": list(
+                            AUTOTILE_CORNERS
+                            if settings.autotile_style == "corner"
+                            else AUTOTILE_EDGES
+                        ),
                         "rule": "bits: 1 = край/угол относится ко второму материалу",
+                        "variants": variants,
+                        "map": "autotile_map.png (вариант 1)",
                         "tiles": [
                             {
-                                "index": index,
-                                **autotile_metadata(index, settings.autotile_style),
-                                "file": f"{stems[index]}_{settings.grid}x{settings.grid}.png",
+                                **record["autotile"],
+                                "variant": record["variant"],
+                                "file": entry["base"],
                             }
-                            for index in range(16)
+                            for record, entry in zip(records, entries)
+                            if record["autotile"]
                         ],
                     },
                     ensure_ascii=False,
@@ -350,6 +425,7 @@ def build_asset_pack(
             "palette": settings.palette,
             "palette_method": settings.palette_method,
             "dither": settings.dither,
+            "variants": variants,
             "autotile": bool(autotile),
             "autotile_style": settings.autotile_style if autotile else None,
             "tiles": entries,
@@ -360,14 +436,18 @@ def build_asset_pack(
             "Asset Forge pack\n"
             f"grid: {settings.grid}x{settings.grid}\n"
             f"seam: {settings.seam}\n"
+            f"variants: {variants}\n"
             "files: <tile>_<grid>.png, <tile>_normal.png, <tile>_height.png,\n"
             "       <tile>_roughness.png, <tile>_ao.png, <tile>_4x4.png\n"
             "also: palette.gpl/.hex/.json, tileset.tiled.json, manifest.json\n",
         )
 
-    # превью: каждый тайл мозаикой 3×3 (стыки видно сразу); авто-тайлы отдельно
     preview = (
-        _autotile_preview(tiles, settings.grid, settings.autotile_style)
+        _autotile_preview(
+            [record["rendered"] for record in records if record["variant"] == 1],
+            settings.grid,
+            settings.autotile_style,
+        )
         if autotile
         else mosaic_sheet(tiles)
     )

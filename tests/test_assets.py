@@ -198,3 +198,29 @@ def test_autotile_archive_has_corner_map_and_json():
     assert meta["tiles"][1]["flags"] == {"TL": True, "TR": False, "BL": False, "BR": False}
     assert meta["tiles"][1]["bits"] == "1000"
     assert Image.open(io.BytesIO(preview)).size[0] > 0
+
+
+def test_pack_variants_produce_distinct_tiles():
+    zip_bytes, _ = build_asset_pack(
+        [(None, _photo())], PackSettings(grid=32, seam="random", variants=2)
+    )
+    archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    names = [n for n in archive.namelist() if n.endswith("_32x32.png")]
+    assert names == ["tile_01_v1_32x32.png", "tile_01_v2_32x32.png"]
+    first = np.asarray(Image.open(io.BytesIO(archive.read(names[0]))))
+    second = np.asarray(Image.open(io.BytesIO(archive.read(names[1]))))
+    assert not np.array_equal(first, second)
+    manifest = json.loads(archive.read("manifest.json"))
+    assert manifest["variants"] == 2
+
+
+def test_autotile_variants_multiply_tile_count():
+    zip_bytes, _ = build_asset_pack(
+        [(None, _photo(seed=1)), (None, _photo(seed=2))],
+        PackSettings(grid=32, seam="off", autotile=True, variants=2),
+    )
+    archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    names = [n for n in archive.namelist() if n.startswith("blob_") and n.endswith("_32x32.png")]
+    assert len(names) == 32
+    meta = json.loads(archive.read("autotile.json"))
+    assert meta["variants"] == 2 and len(meta["tiles"]) == 32

@@ -67,6 +67,7 @@ from .config import (
 from .pack import (
     MAX_PACK_PHOTOS,
     PACK_GRIDS,
+    PACK_VARIANTS,
     PackSettings,
     add_photo,
     build_asset_pack,
@@ -209,9 +210,9 @@ async def cmd_help(message: Message) -> None:
         "📦 Пак — несколько фото → общий тайлсет.\n\n"
         "Под результатом:\n"
         "📦 Собрать ассет — архив из текущей картинки.\n"
-        "🧵 Швы — 8 технологий: авто, рандом, блендинг, кросс-фейд, "
+        "🧵 Швы — 9 технологий: авто, рандом, пэчворк, блендинг, кросс-фейд, "
         "мин-шов, периодизация, зеркало, выкл. Зеркало намеренно симметрично; "
-        "рандом меняет фазу сдвига и убирает заметный повтор.\n"
+        "рандом и quilting убирают заметный повтор.\n"
         "🎨 Палитры — Авто, Game Boy, NES, PICO-8, C64, Ч/Б, 1-bit, ZX, "
         "Sweetie, CGA, Свои; метод: K-means, медианное сечение, октодерево.\n"
         "🎛 Дизеринг — FS, Аткинсон, Байер 8×8/4×4, шум IGN.\n"
@@ -754,6 +755,7 @@ async def _process_quick(
                     palette=palette,
                     palette_method=settings.palette_method,
                     dither=settings.dither,
+                    variants=settings.variants,
                 )
             filename = f"asset_pack_{settings.grid}px.zip"
             caption = (
@@ -1470,17 +1472,18 @@ async def cmd_packdone(message: Message, bot: Bot) -> None:
             pack_sessions[uid] = sources  # сессия не потерялась
             await message.answer("Своя палитра не задана — /palette. Сессия сохранена.")
             return
-    await bot.send_message(message.chat.id, f"🧱 Собираю пак: {len(sources)} тайлов…")
+    expected = 16 * settings.variants if settings.autotile and len(sources) == 2 else len(sources) * settings.variants
+    await bot.send_message(message.chat.id, f"🧱 Собираю пак: {expected} тайлов…")
     async with _jobs:
         zip_bytes, preview = await asyncio.to_thread(build_asset_pack, sources, settings, custom)
     await bot.send_document(
         chat_id=message.chat.id,
         document=BufferedInputFile(zip_bytes, filename=f"asset_pack_{settings.grid}x{settings.grid}.zip"),
         caption=(
-            f"📦 {'16 авто-тайлов (карта 4×4)' if settings.autotile and len(sources) == 2 else f'{len(sources)} тайлов'} · "
+            f"📦 {f'{16 * settings.variants} авто-тайлов (карта 4×4)' if settings.autotile and len(sources) == 2 else f'{len(sources) * settings.variants} тайлов'} · "
             f"{settings.grid}×{settings.grid} · бесшовность: {settings.seam_label()} · "
-            f"{settings.palette_label()} · дизеринг: {settings.dither_label()} · "
-            f"нормал-мапы, 4×4, .gpl/.hex в архиве"
+            f"{settings.palette_label()} · вариантов: {settings.variants} · "
+            f"дизеринг: {settings.dither_label()} · PBR-карты, 4×4, .gpl/.hex"
         ),
     )
     await bot.send_photo(
@@ -1518,7 +1521,8 @@ def _pack_text(settings: PackSettings) -> str:
         f"Бесшовность: {settings.seam_label()}\n"
         f"Палитра: {settings.palette_label()} ({PALETTE_METHOD_LABELS.get(settings.palette_method, settings.palette_method)})\n"
         f"Дизеринг: {settings.dither_label()}\n"
-        f"Авто-тайлы: {('16 переходов, ' + settings.autotile_style) if settings.autotile else 'выкл'}\n"
+        f"Авто-тайлы: {('16 переходов, ' + ('углы' if settings.autotile_style == 'corner' else 'стороны')) if settings.autotile else 'выкл'}\n"
+        f"Варианты тайлов: {settings.variants} (случайный кроп; 1 = центр)\n"
         "Авто-тайлы требуют ровно 2 фото; в архиве карта 4×4 и autotile.json.\n\n"
         "Тайлы — квадратные PNG 1:1 натурального размера (без апскейла, "
         "движки масштабируют сами), бесшовные.\n"
@@ -1570,8 +1574,14 @@ def _pack_keyboard(settings: PackSettings) -> InlineKeyboardMarkup:
         text=f"Схема авто-тайлов: {'углы' if settings.autotile_style == 'corner' else 'стороны'}",
         callback_data="pk:astyle",
     )]
+    variants_row = [InlineKeyboardButton(
+        text=f"Варианты тайлов: {settings.variants}",
+        callback_data="pk:variants",
+    )]
     return InlineKeyboardMarkup(
-        inline_keyboard=[grid_row, *seam_rows, dither_row, method_row, style_row, *palette_rows]
+        inline_keyboard=[
+            grid_row, *seam_rows, dither_row, method_row, style_row, variants_row, *palette_rows
+        ]
     )
 
 
@@ -1601,6 +1611,10 @@ async def cb_pack_set(callback: CallbackQuery) -> None:
         settings.palette_method = methods[(index + 1) % len(methods)]
     elif len(parts) == 2 and parts[1] == "astyle":
         settings.autotile_style = "edge" if settings.autotile_style == "corner" else "corner"
+    elif len(parts) == 2 and parts[1] == "variants":
+        values = list(PACK_VARIANTS)
+        index = values.index(settings.variants) if settings.variants in values else 0
+        settings.variants = values[(index + 1) % len(values)]
     else:
         await callback.answer()
         return
@@ -1811,7 +1825,10 @@ def _keyboard(settings: Settings, view: str = "main") -> InlineKeyboardMarkup:
             ]
         )
     if view == "seam":
-        short = ("auto", "random", "blend", "feather", "cut", "periodic", "mirror", "off")
+        short = (
+            "auto", "random", "quilt", "blend", "feather", "cut",
+            "periodic", "mirror", "off",
+        )
         rows = []
         for index in range(0, len(short), 2):
             row = []
