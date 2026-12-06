@@ -12,6 +12,7 @@ import io
 import logging
 import random
 import time
+import zipfile
 
 from collections import OrderedDict
 from dataclasses import replace
@@ -72,6 +73,7 @@ from .pack import (
     PackSettings,
     add_photo,
     build_asset_pack,
+    build_settings_preview,
     pop_photos,
     purge_pack_sessions,
     sessions as pack_sessions,
@@ -110,6 +112,7 @@ favorites = PerUserStore(max_entries=USER_STORE_MAX_ENTRIES)  # user_id -> Setti
 custom_palettes = PerUserStore(max_entries=USER_STORE_MAX_ENTRIES)  # user_id -> палитра
 my_grids = PerUserStore(max_entries=USER_STORE_MAX_ENTRIES)  # user_id -> свой уровень сетки
 pack_settings = PerUserStore(max_entries=USER_STORE_MAX_ENTRIES)  # user_id -> PackSettings
+_pack_history: dict[int, list[PackSettings]] = {}  # user_id -> стек для «Отменить»
 _palette_flow: set[int] = set()  # пользователи, ожидающие ввода своей палитры
 _grid_flow: dict[int, tuple[int, int]] = {}  # user_id -> (chat_id, message_id) цели
 _sheet_sessions: set[int] = set()  # пользователи, собирающие спрайт-лист
@@ -778,9 +781,16 @@ async def _process_quick(
         )
         await bot.send_photo(
             chat_id=message.chat.id,
-            photo=BufferedInputFile(preview, filename="preview.png"),
-            caption="Превью. Настройки — /packset, следующий файл — снова команда.",
+            photo=BufferedInputFile(preview, filename="atlas_preview.png"),
+            caption="Атлас: номера/углы совпадают с tileset.png.",
         )
+        seam_preview = _zip_entry(zip_bytes, "seam_preview.png")
+        if seam_preview is not None:
+            await bot.send_photo(
+                chat_id=message.chat.id,
+                photo=BufferedInputFile(seam_preview, filename="seam_preview.png"),
+                caption="Проверка шва 3×3: один тайл повторён, это не набор углов.",
+            )
         if uid is not None:
             record_photo(uid)
     except ImageTooLargeError:
@@ -1365,9 +1375,16 @@ async def cb_quick_action(callback: CallbackQuery, bot: Bot) -> None:
         )
         await bot.send_photo(
             chat_id=chat_id,
-            photo=BufferedInputFile(preview, filename="preview.png"),
-            caption="Превью: стыки, палитра и прозрачность",
+            photo=BufferedInputFile(preview, filename="atlas_preview.png"),
+            caption="Атлас: номера/углы совпадают с tileset.png",
         )
+        seam_preview = _zip_entry(zip_bytes, "seam_preview.png")
+        if seam_preview is not None:
+            await bot.send_photo(
+                chat_id=chat_id,
+                photo=BufferedInputFile(seam_preview, filename="seam_preview.png"),
+                caption="Проверка шва 3×3: один тайл повторён, это не набор углов",
+            )
     except ValueError as exc:
         await callback.answer(f"Не получилось: {exc}", show_alert=True)
     except Exception as exc:  # noqa: BLE001
@@ -1506,11 +1523,24 @@ async def cmd_packdone(message: Message, bot: Bot) -> None:
             f"Tiled/NotTiled атлас · расширенный: {'вкл (extras/)' if settings.extended else 'выкл'}"
         ),
     )
+    atlas_caption = (
+        "🖼 Карта 16 переходов: ВЛ/ВП/НЛ/НП — какой угол относится к материалу B"
+        if settings.autotile and len(sources) == 2
+        else "🖼 Атлас: номера и имена тайлов; это содержимое tileset.png"
+    )
     await bot.send_photo(
         chat_id=message.chat.id,
-        photo=BufferedInputFile(preview, filename="pack_preview.png"),
-        caption=f"🖼 Превью (×{max(1, 512 // settings.grid)})",
+        photo=BufferedInputFile(preview, filename="atlas_preview.png"),
+        caption=atlas_caption,
     )
+    seam_preview = _zip_entry(zip_bytes, "seam_preview.png")
+    if seam_preview is not None:
+        await bot.send_photo(
+            chat_id=message.chat.id,
+            photo=BufferedInputFile(seam_preview, filename="seam_preview.png"),
+            caption="🔀 Проверка шва 3×3: один и тот же тайл повторён. "
+                    "Это не набор углов, а тест стыков.",
+        )
 
 
 @router.message(Command("packcancel"))
@@ -1525,13 +1555,32 @@ async def cmd_packcancel(message: Message) -> None:
 
 
 @router.message(Command("packset"))
-async def cmd_packset(message: Message) -> None:
+async def cmd_packset(message: Message, bot: Bot) -> None:
     uid = _user_ok(message)
     if uid is None:
         return
     chats.touch(message.chat.id)
     settings = pack_settings.get(uid) or PackSettings()
-    await message.answer(_pack_text(settings), reply_markup=_pack_keyboard(settings))
+    try:
+        async with _jobs:
+            preview = await asyncio.to_thread(build_settings_preview, settings)
+        await bot.send_photo(
+            message.chat.id,
+            BufferedInputFile(preview, filename="settings_preview.png"),
+            caption=_pack_text(settings),
+            reply_markup=_pack_keyboard(settings),
+        )
+    except Exception as exc:  # noqa: BLE001 — панель должна открыться даже без превью
+        logger.warning("предпросмотр настроек не собрался: %s", exc)
+        await message.answer(_pack_text(settings), reply_markup=_pack_keyboard(settings))
+
+
+def _zip_entry(zip_bytes: bytes, name: str) -> bytes | None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as archive:
+            return archive.read(name)
+    except (KeyError, zipfile.BadZipFile):
+        return None
 
 
 def _pack_text(settings: PackSettings) -> str:
@@ -1548,6 +1597,8 @@ def _pack_text(settings: PackSettings) -> str:
         "В простом паке только tileset.png + tileset.tsx/.json для Tiled/NotTiled.\n\n"
         "Тайлы — квадратные PNG 1:1 натурального размера (без апскейла, "
         "движки масштабируют сами), бесшовные.\n"
+        "Это живой предпросмотр: кнопки сразу меняют картинку, ↩️ Отменить "
+        "возвращает прошлое значение.\n"
         "/pack — начать, /packdone — собрать, /packcancel — отмена."
     )
 
@@ -1604,10 +1655,14 @@ def _pack_keyboard(settings: PackSettings) -> InlineKeyboardMarkup:
         text=f"Расширенный пак: {'вкл' if settings.extended else 'выкл'}",
         callback_data="pk:extended",
     )]
+    history_row = [
+        InlineKeyboardButton(text="↩️ Отменить", callback_data="pk:undo"),
+        InlineKeyboardButton(text="↺ Сброс", callback_data="pk:reset"),
+    ]
     return InlineKeyboardMarkup(
         inline_keyboard=[
             grid_row, *seam_rows, dither_row, method_row, style_row,
-            variants_row, extended_row, *palette_rows
+            variants_row, extended_row, *palette_rows, history_row
         ]
     )
 
@@ -1621,6 +1676,24 @@ async def cb_pack_set(callback: CallbackQuery) -> None:
         return
     parts = (callback.data or "").split(":")
     settings = pack_settings.get(uid) or PackSettings()
+    if len(parts) == 2 and parts[1] == "undo":
+        stack = _pack_history.get(uid, [])
+        if not stack:
+            await callback.answer("Отменять нечего", show_alert=True)
+            return
+        settings = stack.pop()
+        pack_settings.put(uid, settings)
+        await callback.answer("Настройка отменена")
+        await _edit_pack_panel(callback, settings)
+        return
+    if len(parts) == 2 and parts[1] == "reset":
+        _push_pack_history(uid, settings)
+        settings = PackSettings()
+        pack_settings.put(uid, settings)
+        await callback.answer("Настройки сброшены")
+        await _edit_pack_panel(callback, settings)
+        return
+    _push_pack_history(uid, settings)
     if len(parts) == 3 and parts[1] == "grid" and parts[2].isdigit() and int(parts[2]) in PACK_GRIDS:
         settings.grid = int(parts[2])
     elif len(parts) == 3 and parts[1] == "seam" and parts[2] in SEAM_MODES:
@@ -1648,11 +1721,40 @@ async def cb_pack_set(callback: CallbackQuery) -> None:
         await callback.answer()
         return
     pack_settings.put(uid, settings)
+    await _edit_pack_panel(callback, settings)
+    await callback.answer()
+
+
+def _push_pack_history(uid: int, settings: PackSettings) -> None:
+    stack = _pack_history.setdefault(uid, [])
+    stack.append(replace(settings))
+    del stack[:-20]
+
+
+async def _edit_pack_panel(callback: CallbackQuery, settings: PackSettings) -> None:
+    """Перерисовать панель: фото-превью, если оно есть, иначе текст."""
+    message = callback.message
+    preview = None
     try:
-        await callback.message.edit_text(_pack_text(settings), reply_markup=_pack_keyboard(settings))
+        preview = await asyncio.to_thread(build_settings_preview, settings)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("предпросмотр настроек не собрался: %s", exc)
+    if preview is not None and getattr(message, "photo", None):
+        try:
+            await message.edit_media(
+                InputMediaPhoto(
+                    media=BufferedInputFile(preview, filename="settings_preview.png"),
+                    caption=_pack_text(settings),
+                ),
+                reply_markup=_pack_keyboard(settings),
+            )
+            return
+        except TelegramBadRequest:
+            pass
+    try:
+        await message.edit_text(_pack_text(settings), reply_markup=_pack_keyboard(settings))
     except TelegramBadRequest:
         pass  # «message is not modified» и подобное
-    await callback.answer()
 
 
 # ---------------------------------------------------------------- демо-исходник

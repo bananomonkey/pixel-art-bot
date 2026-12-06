@@ -667,6 +667,19 @@ def test_autotile_command_enables_pack_mode():
     handlers.pack_settings.drop(uid)
 
 
+def test_packset_sends_live_preview(env):
+    class FakeMessage(SimpleNamespace):
+        async def answer(self, *args, **kwargs):
+            return None
+
+    message = FakeMessage(
+        chat=SimpleNamespace(id=env.chat_id),
+        from_user=SimpleNamespace(id=44),
+    )
+    _run(handlers.cmd_packset(message, env.bot))
+    assert any(call[0] == "send_photo" for call in env.bot.calls)
+
+
 def test_extended_button_toggles_pack_setting():
     uid = 993
     handlers.pack_settings.drop(uid)
@@ -681,3 +694,33 @@ def test_extended_button_toggles_pack_setting():
     _run(handlers.cb_quick_action(cq, None))
     assert handlers.pack_settings.get(uid).extended is True
     handlers.pack_settings.drop(uid)
+
+
+def test_pack_settings_undo_restores_previous():
+    uid = 994
+    handlers.pack_settings.drop(uid)
+    handlers._pack_history.pop(uid, None)
+
+    class FakeMessage(SimpleNamespace):
+        photo = None
+
+        async def edit_text(self, *args, **kwargs):
+            return None
+
+    def _cq(data):
+        async def _answer(*args, **kwargs):
+            return None
+
+        return SimpleNamespace(
+            data=data,
+            from_user=SimpleNamespace(id=uid),
+            message=FakeMessage(chat=SimpleNamespace(id=1)),
+            answer=_answer,
+        )
+
+    _run(handlers.cb_pack_set(_cq("pk:grid:32")))
+    assert handlers.pack_settings.get(uid).grid == 32
+    _run(handlers.cb_pack_set(_cq("pk:undo")))
+    assert handlers.pack_settings.get(uid).grid == 64
+    handlers.pack_settings.drop(uid)
+    handlers._pack_history.pop(uid, None)

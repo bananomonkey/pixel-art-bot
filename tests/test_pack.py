@@ -130,7 +130,8 @@ def test_build_asset_pack(settings):
     zip_bytes, preview = build_asset_pack(sources, settings)
     archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
     names = archive.namelist()
-    assert {"tileset.png", "tileset.tsx", "tileset.json", "README.txt"} <= set(names)
+    assert {"tileset.png", "tileset.tsx", "tileset.json",
+            "atlas_preview.png", "seam_preview.png", "README.txt"} <= set(names)
     assert not any(name.endswith("_normal.png") for name in names)  # extras выключены
     atlas = Image.open(io.BytesIO(archive.read("tileset.png")))
     assert atlas.size[0] % settings.grid == 0 and atlas.size[1] % settings.grid == 0

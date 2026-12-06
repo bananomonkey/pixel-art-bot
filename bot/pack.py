@@ -19,7 +19,7 @@ from xml.sax.saxutils import escape
 from dataclasses import dataclass
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from .config import ASSET_MAX_PHOTOS, PACK_SESSION_TTL_SECONDS
 from .palettes import FIXED_PALETTES, PALETTE_LABELS
@@ -395,6 +395,44 @@ def _tileset_json(records: list[dict], grid: int, columns: int, rows: int) -> st
     )
 
 
+def _atlas_preview(
+    records: list[dict], grid: int, columns: int, rows: int,
+    style: str = "corner",
+) -> Image.Image:
+    """Подписанный атлас: видно, какой Tile ID где и какой это угол."""
+    if any(record["autotile"] for record in records):
+        # у авто-тайлов уже есть карта 4x4 с ВЛ/ВП/НЛ/НП
+        tiles = [record["rendered"] for record in records]
+        return _autotile_preview(tiles, grid, style)
+    scale = max(1, 512 // max(columns * grid, rows * grid))
+    cell = grid * scale
+    gap = 5
+    sheet = Image.new(
+        "RGB",
+        (columns * cell + (columns + 1) * gap, rows * cell + (rows + 1) * gap),
+        (245, 245, 245),
+    )
+    from PIL import ImageDraw
+
+    font, _ = _font_for(max(9, cell // 7))
+    for index, record in enumerate(records):
+        row, col = divmod(index, columns)
+        tile = record["rendered"]
+        rgb = tile[..., :3]
+        if tile.shape[-1] == 4:
+            rgb = np.where(tile[..., 3:4] >= 128, rgb, 255)
+        up = np.repeat(np.repeat(rgb, scale, axis=0), scale, axis=1)
+        x, y = gap + col * (cell + gap), gap + row * (cell + gap)
+        sheet.paste(Image.fromarray(up.astype(np.uint8), "RGB"), (x, y))
+        draw = ImageDraw.Draw(sheet)
+        label = f"{index}: {record['stem']}"
+        box = draw.textbbox((0, 0), label, font=font)
+        width, height = box[2] - box[0], box[3] - box[1]
+        draw.rectangle((x, y, x + width + 4, y + height + 4), fill=(20, 20, 20))
+        draw.text((x + 2, y + 2), label, fill=(255, 255, 255), font=font)
+    return sheet
+
+
 def _variant_crop(img: Image.Image, seed: int, variant: int, total: int) -> Image.Image:
     """Квадратный кроп: центр для одного варианта, случайное окно для 2–4."""
     if total <= 1:
@@ -412,6 +450,57 @@ def _variant_crop(img: Image.Image, seed: int, variant: int, total: int) -> Imag
     dy = int(rng.integers(1, side)) if side > 1 else 0
     dx = int(rng.integers(1, side)) if side > 1 else 0
     return Image.fromarray(np.roll(arr, (dy, dx), axis=(0, 1)))
+
+
+
+_DEMO_CACHE: dict[str, bytes] = {}
+
+
+def _demo_texture(kind: str) -> bytes:
+    """Демо-текстура для панели настроек: трава/земля, без внешних файлов."""
+    if kind in _DEMO_CACHE:
+        return _DEMO_CACHE[kind]
+    import random
+
+    size = 256
+    if kind == "b":
+        base, accent = (126, 88, 52), (178, 124, 72)
+    else:
+        base, accent = (48, 112, 62), (92, 158, 76)
+    img = Image.new("RGB", (size, size), base)
+    draw = ImageDraw.Draw(img)
+    rng = random.Random(17 if kind == "a" else 29)
+    for _ in range(90):
+        x, y = rng.randint(0, size - 1), rng.randint(0, size - 1)
+        w, h = rng.randint(4, 28), rng.randint(2, 10)
+        color = tuple(max(0, min(255, c + rng.randint(-24, 30))) for c in accent)
+        draw.rectangle((x, y, min(size, x + w), min(size, y + h)), fill=color)
+    arr = np.asarray(img).astype(np.int16)
+    noise = np.random.default_rng(5 if kind == "a" else 7).integers(-10, 11, arr.shape)
+    img = Image.fromarray(np.clip(arr + noise, 0, 255).astype(np.uint8), "RGB")
+    buf = io.BytesIO()
+    img.save(buf, "PNG", optimize=True)
+    _DEMO_CACHE[kind] = buf.getvalue()
+    return _DEMO_CACHE[kind]
+
+
+def build_settings_preview(settings: PackSettings) -> bytes:
+    """Живой предпросмотр панели /packset: атлас/карта с текущими настройками."""
+    palette = settings.palette
+    preview_settings = PackSettings(**{
+        **settings.__dict__,
+        "palette": "auto" if palette == "custom" else palette,
+        "extended": False,
+    })
+    sources = [(None, _demo_texture("a"))]
+    if preview_settings.autotile:
+        sources.append((None, _demo_texture("b")))
+    zip_bytes, _ = build_asset_pack(sources, preview_settings)
+    archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    try:
+        return archive.read("atlas_preview.png")
+    except KeyError:
+        return archive.read("tileset.png")
 
 
 def build_asset_pack(
@@ -540,6 +629,23 @@ def build_asset_pack(
         columns, rows = _atlas_layout(len(records))
         atlas = _build_atlas(records, settings.grid, columns, rows)
         archive.writestr("tileset.png", _png_bytes(atlas))
+        atlas_preview = (
+            _autotile_preview(
+                [record["rendered"] for record in records if record["variant"] == 1],
+                settings.grid,
+                settings.autotile_style,
+            )
+            if autotile
+            else _atlas_preview(records, settings.grid, columns, rows, settings.autotile_style)
+        )
+        atlas_buf = io.BytesIO()
+        atlas_preview.save(atlas_buf, "PNG", optimize=True)
+        archive.writestr("atlas_preview.png", atlas_buf.getvalue())
+        if not autotile:
+            seam_preview = mosaic_sheet(tiles)
+            seam_buf = io.BytesIO()
+            seam_preview.save(seam_buf, "PNG", optimize=True)
+            archive.writestr("seam_preview.png", seam_buf.getvalue())
         archive.writestr(
             "tileset.tsx",
             _tileset_tsx(records, settings.grid, columns, rows),
@@ -696,6 +802,8 @@ def build_asset_pack(
             "tileset.tsx — открой/импортируй в Tiled или NotTiled; размер клетки "
             f"{settings.grid}.\n"
             "tileset.json — Tiled JSON-тайлсет с тем же атласом.\n"
+            "atlas_preview.png — тот же атлас с номерами/подписями тайлов.\n"
+            "seam_preview.png — проверка шва: один тайл повторён 3x3.\n"
             "example.tmx — мини-карта 8x8 для проверки импорта.\n"
             "autotile_map.png / autotile.json — подсказка по угловым переходам "
             "(если включены авто-тайлы).\n"

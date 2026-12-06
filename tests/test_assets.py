@@ -68,6 +68,8 @@ def test_pack_archive_has_maps_metadata_and_tileset():
         "tileset.png",
         "tileset.tsx",
         "tileset.json",
+        "atlas_preview.png",
+        "seam_preview.png",
         "extras/tiles/tile_01_32x32.png",
         "extras/maps/tile_01_normal.png",
         "extras/maps/tile_01_height.png",
@@ -157,6 +159,14 @@ def test_quick_asset_one_photo():
     archive = zipfile.ZipFile(io.BytesIO(zip_bytes))
     assert "tileset.png" in archive.namelist() and "tileset.tsx" in archive.namelist()
     assert Image.open(io.BytesIO(preview)).size[0] > 0
+
+
+def test_settings_preview_returns_image():
+    from bot.pack import build_settings_preview
+
+    for settings in (PackSettings(), PackSettings(autotile=True), PackSettings(variants=2)):
+        payload = build_settings_preview(settings)
+        assert Image.open(io.BytesIO(payload)).format == "PNG"
 
 
 def test_pack_sessions_expire_by_ttl():
